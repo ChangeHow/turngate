@@ -1,9 +1,12 @@
-.PHONY: all host relay relay-linux-amd64 connector check check-host check-relay check-connector fixture contract bench bench-link bench-codecs bench-levels check-web
+.PHONY: all host cli relay relay-linux-amd64 connector check check-host check-relay check-connector fixture contract bench bench-link bench-codecs bench-levels check-web
 
 all: host relay connector
 
-host:
+host: cli
 	go -C host build -trimpath -o ../bin/turngate-host ./cmd/turngate-host
+
+cli:
+	go -C host build -trimpath -o ../bin/turngate ./cmd/turngate
 
 relay:
 	go -C relay build -trimpath -o ../bin/turngate-relay ./cmd/turngate-relay

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 // A plan owns the wire differences for one upstream. The gateway alone
@@ -27,6 +29,50 @@ var providers = map[string]providerFactory{
 	"gpt":      openAI,
 	"glm":      zhipu,
 	"deepseek": deepSeek,
+}
+
+// VerifyLogin checks only the selected account, without a model POST. Reuse
+// the same endpoints, authorization headers and quota parsers as the Host.
+func VerifyLogin(vendor string, env func(string) string) error {
+	factory, ok := providers[vendor]
+	if !ok {
+		return errors.New("unknown provider")
+	}
+	p := factory(env)
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
+	if p.allowance != nil {
+		if len(p.allowance(context.Background(), client)) == 0 {
+			return errors.New("无法读取该账号的额度，请检查凭据、套餐和网络")
+		}
+		return nil
+	}
+	if vendor != "gpt" || p.credential == "" {
+		return errors.New("missing provider credentials")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://api.openai.com/v1/models", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.credential)
+	res, err := client.Do(req)
+	if err != nil {
+		return errors.New("无法连接 OpenAI，请检查网络")
+	}
+	defer res.Body.Close()
+	var models struct{ Data []struct{ ID string } }
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&models) != nil {
+		return errors.New("无法读取 OpenAI 模型列表，请检查 API Key 和读取模型的权限")
+	}
+	allowed := map[string]bool{}
+	for _, m := range models.Data {
+		allowed[m.ID] = true
+	}
+	for _, id := range strings.Split(env("GPT_MODELS"), ",") {
+		if !allowed[id] {
+			return errors.New("所选模型未出现在此 OpenAI 账号的模型列表中")
+		}
+	}
+	return nil
 }
 
 type route struct {

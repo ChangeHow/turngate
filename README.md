@@ -1,6 +1,6 @@
 # Turngate 个人模型网关
 
-Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。Connector 注册原生模型，在扩展页展示 53 周调用热力图、套餐额度和今日统计，在原生 Usage 中提供分厂商明细。
+Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。Connector 注册原生模型，侧栏展示 53 周调用热力图、套餐额度和今日统计。展开工作状态中的「用量」即可查看各家额度和余额。
 
 ```text
 同机：OpenCode → Connector → 127.0.0.1:9173 → Host → 厂商
@@ -14,7 +14,7 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 | 组件 | 运行位置 | 交付物 |
 | --- | --- | --- |
 | [Connector](connector/README.md) | 运行 OpenCode 的设备 | `connector/dist/`，含 TypeScript 扩展、页面和本机 Go 压缩程序，无运行时 npm 依赖 |
-| [Host](host/) | 家中主机 | `bin/turngate-host`，Go |
+| [Host](host/) | 家中主机 | `bin/turngate-host` 服务和 `bin/turngate` 本机管理命令，Go |
 | [Relay](relay/) | 可选的自有服务器 | `bin/turngate-relay`，Go；Linux x86-64 用 `bin/turngate-relay-linux-amd64` |
 
 # 在 OpenChamber 安装
@@ -22,7 +22,7 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 已部署 Host 的用户，在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址：
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.0
+https://github.com/ChangeHow/turngate.git#v0.2.1
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
@@ -31,6 +31,8 @@ https://github.com/ChangeHow/turngate.git#v0.2.0
 - **API Key**：在家中 Host [为这台设备签发](deploy/README.md#设备)的完整 Key。整行粘贴，包含句点后的部分。
 
 保存后自动加载可用模型，设备无需安装证书或登录厂商。管理设备、查看[用量和诊断](deploy/README.md#host-用量与诊断)都可在 Host 本机完成。详见[连接配置](connector/README.md#使用方式)。
+
+在已配置[本机管理命令](deploy/README.md#本机管理命令)的 macOS Host 上，运行 `turngate auth login` 添加厂商，再用 `turngate devices add "Work MBP"` 领取设备 Key。遇到问题时，打开 Turngate 侧栏底部的「诊断与反馈」，检查报告后自行提交 Issue。
 
 该 tag 的根目录是预构建扩展，支持 macOS 和 Linux 的 ARM64、x86-64。默认分支是三端源码。仓库和安装包不提供账号或共享网关。
 
@@ -45,7 +47,7 @@ make check
 
 `make check` 对 Host、Relay 和 Connector 内的 Go 压缩程序执行 `go vet` 和竞态测试，构建并测试扩展，再用独立进程验证三端契约。只使用随机回环端口、临时证书和合成上游。未提供 `OPENCHAMBER_SDK_ROOT` 时会跳过真实 SDK 校验；真实 Web 联测另见 [Connector 验证](connector/README.md#运行要求与验证)。
 
-按需单独构建：`make host`、`make relay`、`make relay-linux-amd64` 或 `make connector`。`make all` 构建本机三端。复制扩展时保留 `turngate-compress` 的执行权限，目标平台和架构须匹配。测试用的 `fixture-host` 不得部署。
+按需单独构建：`make host`（含 CLI）、`make cli`、`make relay`、`make relay-linux-amd64` 或 `make connector`。`make all` 构建本机三端。复制扩展时保留 `turngate-compress` 的执行权限，目标平台和架构须匹配。测试用的 `fixture-host` 不得部署。
 
 # 本机接入
 

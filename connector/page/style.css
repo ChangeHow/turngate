@@ -97,6 +97,16 @@ input:focus-visible, button:focus-visible { outline: 2px solid var(--oc-focus) }
 .bulk-action:hover { color: var(--oc-fg) }
 .dim { opacity: .5 }
 footer { margin-top: 12px; font-size: 13px }
+#feedback { margin-top: 20px; font-size: 13px; color: var(--oc-muted) }
+#feedback summary { cursor: pointer; width: fit-content }
+#feedback summary:hover, #feedback button { color: var(--oc-fg) }
+#feedback textarea {
+  display: block; width: 100%; resize: vertical; padding: 10px; border: 1px solid var(--oc-border);
+  border-radius: 8px; font: 12px/1.6 ui-monospace, monospace; color: var(--oc-fg); background: var(--oc-subtle);
+}
+#feedback small { overflow-wrap: anywhere; user-select: text }
+#feedback button:disabled { opacity: .6; cursor: wait }
+#feedback button:hover { background: var(--oc-hover) }
 main[aria-busy=true] { opacity: .72 }
 @media (max-width: 510px) {
   .tools small { max-width: 82px; text-align: right }

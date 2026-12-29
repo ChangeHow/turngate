@@ -4,6 +4,7 @@ import { watch } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { listen } from '../bridge.js';
+import { Diagnostics } from '../diagnostics.js';
 import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
 import { catalog, forClient } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
@@ -15,6 +16,7 @@ import type { Close, DisplayModel, ModelStatus, PluginContext, Registration, Unk
 
 export async function setup(ctx: PluginContext, connectTransport: typeof openTransport = openTransport): Promise<Close> {
   const options = ctx.options ?? {};
+  const diagnostics = new Diagnostics();
   let key = gatewayKey(options.apiKey);
   let warning = key ? '' : '请在 Plugin options 中填写 Gateway domain 和 API Key。';
   // A native key connection is persisted by OpenCode; provider settings are
@@ -47,13 +49,15 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     }
     if (key) {
       try {
-        transport = await connectTransport(options, key, adapterKey);
+        transport = await connectTransport(options, key, adapterKey, undefined, diagnostics);
+        diagnostics.add('setup', String(options.gatewayURL).trim().toLowerCase() === 'local' ? 'local' : 'remote');
       } catch (err) {
         if (!(err instanceof PairingError)) throw err;
         warning = err.message;
+        diagnostics.add('setup', 'invalid');
         key = null;
       }
-    }
+    } else diagnostics.add('setup', 'missing');
     if (transport) {
       track(await ctx.shell.hook('create.before', ({ env }) => {
         // Multiple locations can share the same managed OpenCode process.
@@ -102,6 +106,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         warning = '';
         return next;
       } catch {
+        if (response.status === undefined || response.status === 0) diagnostics.add('catalog', response.data ? 'invalid' : 'unavailable');
         warning = connected ? '刷新失败，保留上次获取的模型。' : '无法读取模型，请检查网关连接。';
         return current;
       }
@@ -134,10 +139,12 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     let queue = Promise.resolve();
     function run(action: Action, input?: UnknownObject) {
       const task = queue.then(() => update(action, input));
-      queue = task.then(() => {}, () => {});
+      queue = task.then(() => {}, () => {
+        if (!signal.aborted) diagnostics.add(action === '/edit' ? 'preferences' : 'catalog', 'unavailable');
+      });
       return task;
     }
-    const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor));
+    const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
     async function followModels() {
       for await (const _ of ctx.event.subscribe({ types: ['model.updated'], signal })) {
         if (signal.aborted) break;
@@ -149,6 +156,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     if (dir) {
       closeIPC = await listen(dir, async (input, path) => {
         const body = object(input);
+        if (path === '/diagnostics') return diagnostics.snapshot();
         if (path === '/activity') return usage.activity();
         if (path === '/overview') return usage.overview();
         if (path !== '/quota') return run(path, body);
@@ -162,7 +170,10 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       const watcher = watch(dir, { signal }, (_, name) => {
         if (!name || name === 'models.json') void run('sync');
       });
-      watcher.on('error', () => watcher.close());
+      watcher.on('error', () => {
+        diagnostics.add('preferences', 'unavailable');
+        watcher.close();
+      });
     }
     timer = setInterval(() => void run('timer'), 60000);
     timer.unref();

@@ -25,6 +25,15 @@
     <div id="models" hidden>
       <div id="list"></div>
     </div>
+    <details id="feedback">
+      <summary>诊断与反馈</summary>
+      <p>只汇总本机插件运行期间的事件。请检查内容，在 GitHub 粘贴报告并补充复现步骤。Issue 公开可见。</p>
+      <textarea id="report" aria-label="诊断报告" rows="7" wrap="off" readonly></textarea>
+      <footer>
+        <button id="issue" type="button" disabled>复制并打开 Issue</button>
+        <small id="feedback-status" role="status"></small>
+      </footer>
+    </details>
   </main>
   <script type="module" src="./app.js"></script>
 </body>

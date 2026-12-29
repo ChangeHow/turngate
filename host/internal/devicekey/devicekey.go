@@ -37,8 +37,11 @@ var (
 	errRecord    = errors.New("device key record unavailable or invalid")
 )
 
-func validLabel(label string) bool {
-	return labelPattern.MatchString(label) && !strings.HasSuffix(label, " ") && !strings.HasPrefix(label, prefix)
+func ValidateLabel(label string) error {
+	if !labelPattern.MatchString(label) || strings.HasSuffix(label, " ") || strings.HasPrefix(label, prefix) {
+		return errors.New("use a device label of 1–64 characters starting with a letter or number")
+	}
+	return nil
 }
 
 func digest(token string) string {
@@ -77,7 +80,7 @@ func (dir Dir) read(id string) (Device, error) {
 	}
 	var d Device
 	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &d) != nil || !validLabel(d.Label) || d.CreatedAt.IsZero() ||
+	if err != nil || json.Unmarshal(data, &d) != nil || ValidateLabel(d.Label) != nil || d.CreatedAt.IsZero() ||
 		!hexPattern.MatchString(d.Digest) || d.ID() != id {
 		return Device{}, errRecord
 	}
@@ -128,8 +131,8 @@ func (dir Dir) List() ([]Device, error) {
 }
 
 func (dir Dir) Issue(label string) (string, error) {
-	if !validLabel(label) {
-		return "", errors.New("use a device label of 1–64 characters starting with a letter or number")
+	if err := ValidateLabel(label); err != nil {
+		return "", err
 	}
 	if err := dir.check(); err != nil {
 		return "", err

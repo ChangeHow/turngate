@@ -5,11 +5,14 @@ import { Agent, request } from 'node:https';
 import { isIP } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { compressor, maxBody, type Compressor } from './compression.js';
+import { networkFailure, type Diagnostics, type Outcome } from './diagnostics.js';
 import { baseURL, gatewayKey } from './gateway.js';
 
 const maxCallMs = 15 * 60 * 1000 + 30_000;
-const reads = new Set(['/health', '/v1/models', '/v1/usage', '/v1/quota']);
-const writes = new Set(['/v1/responses', '/v1/chat/completions']);
+const reads = new Map<string, 'loopback' | 'models' | 'usage' | 'quota'>([
+  ['/health', 'loopback'], ['/v1/models', 'models'], ['/v1/usage', 'usage'], ['/v1/quota', 'quota'],
+]);
+const writes = new Map<string, 'responses' | 'chat'>([['/v1/responses', 'responses'], ['/v1/chat/completions', 'chat']]);
 
 export interface Transport {
   baseURL: string;
@@ -77,7 +80,7 @@ function fail(res: ServerResponse, status: number) {
   res.end();
 }
 
-async function payload(req: IncomingMessage, codec: Compressor | undefined, zstd: boolean, signal: AbortSignal) {
+async function payload(req: IncomingMessage, codec: Compressor | undefined, zstd: boolean, signal: AbortSignal, diagnostics?: Diagnostics) {
   const encoding = req.headers['content-encoding'] ?? 'identity';
   if (encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'zstd') return { status: 415 } as const;
   const chunks: Buffer[] = [];
@@ -92,6 +95,7 @@ async function payload(req: IncomingMessage, codec: Compressor | undefined, zstd
   if (codec && encoding === 'identity' && size >= 1024) {
     const method = zstd ? 'zstd' : 'gzip';
     const compressed = await codec.encode(raw, method, signal);
+    if (!compressed && !signal.aborted) diagnostics?.add('compression', 'fallback');
     // Any fallback happens before the only upstream POST is constructed.
     if (compressed && compressed.length < size) return { data: compressed, encoding: method } as const;
   }
@@ -126,6 +130,7 @@ async function destination(options: Record<string, unknown>, key: string) {
 // paired key can also call a co-located Host directly, without this adapter.
 export async function openTransport(
   options: Record<string, unknown>, key: string, adapterKey?: string, codec: Compressor = compressor(),
+  diagnostics?: Diagnostics,
 ): Promise<Transport> {
   if (!gatewayKey(key) || (adapterKey !== undefined && !gatewayKey(adapterKey))) throw Error('Invalid device key');
   const remote = await destination(options, key);
@@ -146,23 +151,37 @@ export async function openTransport(
     const expected = post ? postAuth : readAuth;
     const supplied = Buffer.from(req.headers.authorization ?? '');
     if (req.headers.origin !== undefined || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      diagnostics?.add('loopback', 'http', 401);
       return fail(res, 401);
     }
     const path = req.url ?? '';
-    if (!(post ? writes.has(path) : req.method === 'GET' && reads.has(path))) return fail(res, 404);
+    const scope = post ? writes.get(path) : req.method === 'GET' && reads.get(path);
+    if (!scope) {
+      diagnostics?.add('loopback', 'http', 404);
+      return fail(res, 404);
+    }
+    const started = performance.now();
+    let outcome: Outcome | undefined;
     const controller = new AbortController();
     active.add(controller);
-    const timeout = setTimeout(() => controller.abort(), maxCallMs);
+    const expire = () => {
+      outcome = 'timeout';
+      controller.abort();
+    };
+    const timeout = setTimeout(expire, maxCallMs);
     res.once('close', () => {
       clearTimeout(timeout);
       active.delete(controller);
+      const status = res.headersSent ? res.statusCode : 0;
+      const result = outcome ?? (!res.writableFinished ? 'cancelled' : status >= 400 ? 'http' : 'ok');
+      diagnostics?.add(scope, result, status, performance.now() - started);
       if (!res.writableFinished) controller.abort();
     });
     try {
       const headers: Record<string, string> = { authorization, 'accept-encoding': 'identity' };
       let body: Buffer | undefined;
       if (post) {
-        const result = await payload(req, compress, zstd, controller.signal);
+        const result = await payload(req, compress, zstd, controller.signal, diagnostics);
         if ('status' in result) return fail(res, result.status);
         body = result.data;
         headers['content-type'] = 'application/json';
@@ -187,13 +206,20 @@ export async function openTransport(
           'content-type': incoming.headers['content-type'] ?? 'application/json',
           'cache-control': 'no-store',
         });
-        incoming.once('error', () => res.destroy());
+        incoming.once('error', () => {
+          outcome ??= 'interrupted';
+          res.destroy();
+        });
         incoming.pipe(res);
       });
-      outgoing.once('error', () => fail(res, controller.signal.aborted ? 504 : 502));
-      outgoing.setTimeout(maxCallMs, () => controller.abort());
+      outgoing.once('error', err => {
+        outcome ??= controller.signal.aborted ? 'cancelled' : networkFailure((err as NodeJS.ErrnoException).code);
+        fail(res, controller.signal.aborted ? 504 : 502);
+      });
+      outgoing.setTimeout(maxCallMs, expire);
       outgoing.end(body);
     } catch {
+      outcome ??= controller.signal.aborted ? 'cancelled' : 'network';
       fail(res, 502);
     }
   });

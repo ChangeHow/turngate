@@ -365,10 +365,10 @@ async function verify() {
   }
   const quota = await api('quota/ext-turngate-connector');
   assert.equal(quota.ok, true);
-  assert.equal(quota.usage.windows['DeepSeek · quota · CNY'].valueLabel, '10.00 CNY');
-  assert.equal(quota.usage.windows['GPT · quota · 5h'].usedPercent, 12);
-  assert.equal(quota.usage.windows['GLM · today'].value.count, 1);
-  assert.match(quota.planLabel, /GLM: Quota unavailable/);
+  assert.equal(quota.usage.windows.DeepSeek.valueLabel, '¥10.00');
+  assert.equal(quota.usage.windows['GPT · 5h'].usedPercent, 12);
+  assert.ok(Object.keys(quota.usage.windows).every(name => !name.startsWith('GLM') && !/ · (today|measured|tokens)$/.test(name)));
+  assert.ok(!quota.planLabel);
   const [overview, activity] = await Promise.all([page('/overview'), page('/activity')]);
   assert.equal(overview.today.Calls, 3);
   assert.equal(overview.today.Measured, 3);
@@ -421,7 +421,8 @@ async function verify() {
   const secondURL = await adapterURL();
   const repaired = await api('experimental/generate/text', 'POST', { model, prompt: 'fixture' });
   assert.ok(repaired.data.text === 'ok', 'Generation after re-pairing failed');
-  assert.equal((await api('quota/ext-turngate-connector')).usage.windows['GPT · today'].value.count, 4);
+  assert.equal(total((await json(c.baseURL, '/usage', c.key)).days, 'gpt').Calls, 4);
+  assert.equal((await api('quota/ext-turngate-connector')).usage.windows['GPT · 5h'].usedPercent, 12);
   await c.restartRelay();
   for (const session of sessions.slice(0, found.length)) await resumeWithTool(session);
   // Exercise the remaining presets through real sessions, one per vendor at a time.

@@ -4,12 +4,13 @@ import { chmod, mkdtemp, readFile, readdir, rename, rmdir, unlink, writeFile } f
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { object } from './gateway.js';
+import { Diagnostics } from './diagnostics.js';
 import type { Close, PagePath, PageResponses, QuotaResult } from './contracts.js';
 
 type Command = '/quota' | PagePath;
-type Result = QuotaResult | PageResponses[PagePath];
+type Result = QuotaResult | PageResponses[PagePath] | ReturnType<Diagnostics['snapshot']>;
 type Handle = (body: unknown, path: Command) => Promise<Result>;
-const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/overview', '/activity'];
+const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/overview', '/activity', '/diagnostics'];
 
 export function server(authorize: (req: IncomingMessage) => boolean, handle: Handle): Server {
   return createServer(async (req, res) => {
@@ -69,12 +70,27 @@ export async function listen(dir: string, handle: Handle): Promise<Close> {
 
 export async function call(dir: string, body: unknown, path: Command = '/quota'): Promise<Result> {
   const entries = (await readdir(dir)).filter(file => /^bridge-\d+-turngate-\w+\.json$/.test(file)).sort().reverse();
+  async function read(file: string) {
+    const metadata: unknown = JSON.parse(await readFile(join(dir, file), 'utf8'));
+    const socket = object(metadata)?.socket;
+    if (typeof socket !== 'string') throw Error('Connector unavailable');
+    return query(socket, body, path);
+  }
+  if (path === '/diagnostics') {
+    // The workspace that made the failed call may not be the newest one.
+    const totals = new Diagnostics();
+    let instances = 0;
+    for (const result of await Promise.allSettled(entries.map(read))) {
+      if (result.status !== 'fulfilled' || !result.value || typeof result.value !== 'object' || !('counters' in result.value)
+        || !Array.isArray(result.value.counters)) continue;
+      instances++;
+      for (const row of result.value.counters.slice(0, 64)) totals.merge(row);
+    }
+    return totals.report(instances);
+  }
   for (const file of entries) {
     try {
-      const metadata: unknown = JSON.parse(await readFile(join(dir, file), 'utf8'));
-      const socket = object(metadata)?.socket;
-      if (typeof socket !== 'string') throw Error('Connector unavailable');
-      return await query(socket, body, path);
+      return await read(file);
     } catch (error) {
       // Only a closed or orphaned listener permits trying another location.
       const code = object(error)?.code;
@@ -86,7 +102,8 @@ export async function call(dir: string, body: unknown, path: Command = '/quota')
 
 function query(socket: string, body: unknown, path: Command): Promise<Result> {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath: socket, method: 'POST', path, signal: AbortSignal.timeout(12000) }, async res => {
+    const signal = AbortSignal.timeout(path === '/diagnostics' ? 1500 : 12000);
+    const req = request({ socketPath: socket, method: 'POST', path, signal }, async res => {
       try {
         let text = '';
         res.setEncoding('utf8');

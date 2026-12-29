@@ -1,11 +1,11 @@
 # 使用方式
 
-Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。扩展页展示调用历史、厂商额度和模型偏好，原生 Usage 显示分厂商明细。设备只需要一个扩展包。
+Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度、模型偏好和诊断。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
 在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装：
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.0
+https://github.com/ChangeHow/turngate.git#v0.2.1
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -18,7 +18,7 @@ https://github.com/ChangeHow/turngate.git#v0.2.0
 | 字段 | 远端设备 | OpenCode 与 Host 在同一台机器 |
 | --- | --- | --- |
 | **Gateway domain** (`gatewayURL`) | 例如 `relay.example.com` | `local` |
-| **API Key** (`apiKey`，保密字段) | `keys issue` 输出的完整一行，包括句点和后缀 | `keys issue-local` 输出的密钥或现有的本机静态密钥 |
+| **API Key** (`apiKey`，保密字段) | `turngate devices add` 交付的完整一行，包括句点和后缀 | `turngate devices add --local` 交付的密钥或现有的本机静态密钥 |
 
 远端默认使用 TCP 9175。仅当部署使用其他数据端口时，在域名后加 `:端口`。插件从 Key 中读取 Host 的专用公开 CA 证书，在发送凭据前验证 TLS 1.3 和 `host.<网关域名>`。无需下载证书、指定路径或设置压缩参数。连接失败或缺少配置时不会回退到明文直连。`local` 显式选择固定回环地址 `http://127.0.0.1:9173/v1`。
 
@@ -28,12 +28,24 @@ https://github.com/ChangeHow/turngate.git#v0.2.0
 
 要让 CLI 和 Web 看见同一批模型及会话，在 CLI 用 [`opencode --server <URL>`](https://opencode.ai/docs/cli#background-service) 指向同一个 OpenChamber 托管服务入口，并选择相同工作目录。使用该入口原有的访问控制。单独启动的 OpenCode 进程不会自动获得此扩展的配对密钥。
 
-# 扩展页
+# 原生 Usage
+
+在 **Settings → Usage → Turngate** 勾选「在工作状态面板中显示」。手动展开「用量」和 Turngate，按 GLM、GPT、DeepSeek 的固定顺序查看额度。切换对话或模型时列表不变。剩余或已用比例、重置时刻或倒计时沿用 OpenChamber 的设置。
+
+只列出厂商提供的有效窗口，`0%` 和重置时间会保留。人民币余额按原始精度展示，例如 `¥12 840.75`。当所有厂商都没返回可用额度时，扩展清空额度行，OpenChamber 可能仍显示空状态。网关连接失败时，宿主可能保留上次读数并提示刷新失败。
+
+# 侧栏
 
 - **每日调用**：按 Host 的日期展示近 53 周，从周日开始。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。某天缺少完整计量时隐藏该日的 Token 总数。单独刷新热力图只读账本。
-- **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 按实际返回的窗口展示，例如只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。扩展页显示剩余比例，原生 Usage 显示已用比例，两处均隐藏 GLM MCP。DeepSeek 仅显示厂商返回的账户余额和币种。
+- **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。侧栏和原生 Usage 均隐藏 GLM MCP。DeepSeek 显示厂商返回的账户余额和币种。
 - **今日统计**：四项分别是调用次数、输入与输出 Token、缓存读取和已计量调用。数据来自经过 Host 的所有设备，缓存已包含在输入中。未计量调用不会补算，Host 有未落盘计数时显示提示。这里的数字不能代表整个厂商账号的历史用量。
 - **可用模型**：列表用 K、M、B 缩写上下文和输出上限，例如 `1,048,576` 显示为 `1.049M`。点铅笔可查看精确值、修改显示名称或收紧上下文上限。上限须在原模型的输出上限和上下文上限之间。恢复默认会清除名称和上下文覆盖；眼睛按钮单独控制选择器可见性。设置只影响本设备上的工作区，原始模型 ID、品牌、路由和历史统计保持不变。
+
+## 诊断与反馈
+
+遇到问题后，在重启插件前展开侧栏底部的「诊断与反馈」。查看报告，点「复制并打开 Issue」，将报告粘贴到 [GitHub Issue](https://github.com/ChangeHow/turngate/issues/new)，补充复现步骤后自行提交。剪贴板不可用时可手动复制。Issue 公开可见，请勿粘贴密钥、私有地址或对话内容。
+
+报告汇总本机仍在运行的工作区，包含版本、平台、实例数、固定事件分类、HTTP 状态、次数、平均和最大耗时及 UTC 时间。每个实例只在内存保留最多 64 组计数。报告不含请求头、密钥、对话、模型 ID、上游错误原文或工作区路径。插件不会自动提交，也不会把报告附到网址上。
 
 # 客户端兼容层
 
@@ -58,12 +70,12 @@ Host 的 `GET /v1/models` 统一返回模型 ID、厂商和原生协议路径。
 - 远端对至少 1,024 字节的未压缩请求使用随包 Go 程序，按[模型发现结果](../protocol/README.md#请求体编码)优先使用 zstd，旧 Host 使用 gzip。zstd 在 128 KiB 以下用最快档，从 128 KiB 起增加压缩强度，窗口随请求大小调整。只采用更小的结果，不跨请求共享字典。压缩进程不可用时发原文，TLS 校验不变。模型 POST 只发送一次。
 - 模型发现和 Usage 读取 `GET /v1/models`、`GET /v1/quota`、`GET /v1/usage`。模型请求走 `POST /v1/responses` 或 `POST /v1/chat/completions`。Connector 不直接访问厂商，禁止重定向和模型 POST 重试。
 - `/v1/quota` 使用统一结构：每个厂商为 `{status, windows}`，`status` 是 `ok`、`unsupported` 或 `unavailable`；窗口使用 `name`、可选 `usedPercent`、可选毫秒 `resetAt`、可选字符串 `balance`。窗口名不限于 `5h`、`weekly` 或货币名。
-- `/v1/usage` 使用 Host 的 `{today, unsaved, days}` 和大写 `Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached`、`Bytes`。日历和今日汇总包含所有设备的调用，原生卡片按当前配置的厂商列出窗口。
-- 配额与用量并行读取、独立降级；某家配额失败仍显示其余配额及可用的今日统计。同一插件实例合并正在进行的读取，不缓存已完成的账号响应。原生 SDK 最多接受 32 个窗口；超过时优先保留各家的今日统计，并标注截断。
+- `/v1/usage` 使用 Host 的 `{today, unsaved, days}` 和大写 `Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached`、`Bytes`。日历和今日汇总包含所有设备的调用。
+- 侧栏并行读取额度与账本，两者独立降级；原生 Usage 只请求 `/v1/quota`。同一插件实例合并正在进行的读取，不缓存已完成的账号响应。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
 - 配对密钥只通过 OpenChamber 的 secret option 交付给插件。不要把它填进 OpenCode 的 Provider settings、原生 integration key 或明文配置。原生适配器使用随机环境变量引用临时令牌，令牌仅允许该实例的模型 POST，不能读取用量或访问 Host。Shell 创建钩子移除这些临时变量，卸载时插件清除自己的变量。
 - 扩展不保存用量、提示词、输出、工具参数或上游错误。宿主数据目录内的扩展登记只含私有 IPC socket 的位置，`models.json` 只含模型偏好，均使用 `0600` 权限。
 
-原生 Usage 使用 `ext-turngate-connector`，manifest 中 `quota.providers` 为空数组，避免要求设备登录厂商。受宿主认证保护的 service 提供 `/health`、`/quota` 和页面的 `/status`、`/refresh`、`/edit`、`/overview`、`/activity`，不接收模型请求。它通过权限为 `0600` 的 Unix socket 调用插件；socket 所在随机临时目录为 `0700`。每个工作区分别登记套接字，关闭其中一个不会停用其他工作区。只有插件读取 secret option，service 不转发宿主请求中的 credentials 集合。
+原生 Usage 使用 `ext-turngate-connector`，manifest 中 `quota.providers` 为空数组，避免要求设备登录厂商。受宿主认证保护的 service 提供 `/health`、`/quota` 和侧栏的 `/status`、`/refresh`、`/edit`、`/overview`、`/activity`、`/diagnostics`，不接收模型请求。它通过权限为 `0600` 的 Unix socket 调用插件；socket 所在随机临时目录为 `0700`。每个工作区分别登记套接字，关闭其中一个不会停用其他工作区。只有插件读取 secret option，service 不转发宿主请求中的 credentials 集合。
 
 # 运行要求与验证
 
@@ -86,7 +98,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.0 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.1 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。
@@ -107,13 +119,13 @@ npm --prefix connector/brands run render
 npm --prefix connector run build
 ```
 
-[生成脚本](brands/render.mjs)使用独立锁定的 React 19 和 `@lobehub/icons`，同时更新 SVG 与许可。扩展页继续使用 React 18。额度卡片的图标为 17px，模型行的图标为 16px。
+[生成脚本](brands/render.mjs)使用独立锁定的 React 19 和 `@lobehub/icons`，同时更新 SVG 与许可。侧栏继续使用 React 18。额度卡片的图标为 17px，模型行的图标为 16px。
 
 # 来源与许可
 
 - [OpenChamber SDK 扩展文档](https://github.com/openchamber/openchamber/blob/main/packages/sdk/DOCUMENTATION.md)：安装来源、版本与扩展能力。
 - [Magpie Connector 1.3.1 的页面组件](https://github.com/ChangeHow/magpie-connector/tree/332bc68504821636859ab72ac8f684ba08936828/page)：沿用页面、热力图、额度条、模型编辑交互和样式，改接 Turngate 数据并替换品牌。保留 [MIT 许可](LICENSE.magpie)。
-- [Turngate 图标](turngate.svg)：扩展页、侧栏和 Provider 共用单色双翼球线稿，小尺寸下简化细节。
+- [Turngate 图标](turngate.svg)：侧栏和 Provider 共用单色双翼球线稿，小尺寸下简化细节。
 - [LobeHub Icons](https://github.com/lobehub/lobe-icons)：GPT、GLM、DeepSeek 分别使用 OpenAI Mono、ZAI Mono 和 DeepSeek Color。保留 [MIT 许可](brands/LICENSE)。
 - [Lucide](https://lucide.dev/)：刷新、编辑和显示或隐藏模型的操作图标。构建产物的 `THIRD_PARTY_NOTICES` 附带页面、图标和 Go 压缩程序相关许可。
 - [OpenCode CLI](https://opencode.ai/docs/cli#background-service)、[Models](https://opencode.ai/docs/models) 和[服务端插件 API](https://opencode.ai/docs/build/plugins/server#models)：连接已有服务、模型目录与推理档位。

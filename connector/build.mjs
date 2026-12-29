@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import brands from './brands/icons.json' with { type: 'json' };
 
 const root = fileURLToPath(new URL('.', import.meta.url));
+const source = JSON.parse(await readFile(new URL('package.json', import.meta.url), 'utf8'));
 const release = process.argv.includes('--release');
 const dist = join(root, release ? 'release' : 'dist');
 // Never publish files left by an earlier build.
@@ -40,7 +41,7 @@ for (const file of ['index.html', 'style.css']) await copyFile(join(root, 'page'
 await build({
   absWorkingDir: root, entryPoints: ['page/main.ts'], outfile: join(dist, 'page/app.js'),
   bundle: true, minify: true, format: 'esm',
-  define: { __ICONS__: JSON.stringify(icons), __BRAND_ICONS__: JSON.stringify(brands) },
+  define: { __ICONS__: JSON.stringify(icons), __BRAND_ICONS__: JSON.stringify(brands), __VERSION__: JSON.stringify(source.version) },
 });
 
 const go = args => execFileSync('go', ['-C', 'compress', ...args], { cwd: root, encoding: 'utf8' }).trim();
@@ -58,7 +59,6 @@ const licenses = {
 const notices = await Promise.all(Object.entries(licenses).map(async ([name, file]) => `${name}\n${await readFile(file, 'utf8')}`));
 await writeFile(join(dist, 'THIRD_PARTY_NOTICES'), notices.join('\n'));
 
-const source = JSON.parse(await readFile(new URL('package.json', import.meta.url), 'utf8'));
 // Install only this directory: no compiler, source tree, runtime dependency, or lifecycle script is needed.
 const manifest = Object.fromEntries(['name', 'version', 'private', 'type', 'description', 'engines', 'openchamber']
   .map(key => [key, source[key]]));

@@ -5,6 +5,7 @@ import { prependBrand } from './brand.js';
 import type { DisplayModel, PagePath, PageResponses, UnknownObject } from '../src/contracts.js';
 
 declare const __ICONS__: Record<'Eye' | 'EyeOff' | 'Pencil' | 'RefreshCw', string>;
+declare const __VERSION__: string;
 
 const host = connectHost();
 const $ = (id: string) => document.getElementById(id)!;
@@ -12,6 +13,7 @@ const main = document.querySelector('main')!;
 const showSummary = setupSummary(request, icon);
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 }).format;
 let mounted = false;
+let lastFailure = '';
 
 function node<T extends keyof HTMLElementTagNameMap>(tag: T, text: string | null, className?: string) {
   const el = document.createElement(tag);
@@ -21,10 +23,63 @@ function node<T extends keyof HTMLElementTagNameMap>(tag: T, text: string | null
 }
 
 async function request<P extends PagePath>(path: P, body: UnknownObject = {}): Promise<PageResponses[P]> {
-  const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
-  if (result.status !== 200) throw Error();
-  return JSON.parse(result.body);
+  try {
+    const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
+    if (result.status !== 200) throw Error();
+    return JSON.parse(result.body);
+  } catch {
+    if (path !== '/diagnostics') lastFailure = `panel: ${path} unavailable`;
+    throw Error('Service unavailable');
+  }
 }
+
+const feedback = document.querySelector<HTMLDetailsElement>('#feedback')!;
+const report = document.querySelector<HTMLTextAreaElement>('#report')!;
+const issue = document.querySelector<HTMLButtonElement>('#issue')!;
+const feedbackStatus = $('feedback-status');
+const issueURL = 'https://github.com/ChangeHow/turngate/issues/new';
+let snapshot = 0;
+let manualCopy = false;
+feedback.ontoggle = async () => {
+  const current = ++snapshot;
+  manualCopy = false;
+  issue.disabled = true;
+  issue.textContent = '复制并打开 Issue';
+  report.value = '';
+  if (!feedback.open) return;
+  feedbackStatus.textContent = '正在读取…';
+  const data = await request('/diagnostics').catch(() => null);
+  if (snapshot !== current) return;
+  const details = data?.instances ? data.report : data ? 'plugin: unavailable' : 'service: unavailable';
+  report.value = ['### Turngate 诊断', '```text', `Connector v${__VERSION__} · ${new Date().toISOString()}`,
+    lastFailure, details, '```'].filter(Boolean).join('\n');
+  feedbackStatus.textContent = '';
+  issue.disabled = false;
+};
+
+issue.onclick = async () => {
+  issue.disabled = true;
+  try {
+    if (!manualCopy) {
+      try {
+        await host.writeClipboard(report.value);
+        feedbackStatus.textContent = '已复制，请粘贴到 Issue 正文。';
+      } catch {
+        report.select();
+        feedbackStatus.textContent = '请手动复制选中的报告，再打开 Issue。';
+        manualCopy = true;
+        issue.textContent = '打开 Issue';
+        return;
+      }
+    }
+    // The report stays off the URL and out of requests until the user pastes it.
+    await host.openUrl(issueURL);
+  } catch {
+    feedbackStatus.textContent = `请手动打开 ${issueURL}`;
+  } finally {
+    issue.disabled = false;
+  }
+};
 
 async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObject = {}) {
   if (main.inert) return;

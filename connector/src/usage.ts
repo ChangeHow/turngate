@@ -1,20 +1,23 @@
 import { baseURL, getJSON, object, vendors } from './gateway.js';
+import type { Diagnostics } from './diagnostics.js';
 import type { Activity, DayTotals, Fetch, Overview, UnknownObject, UsageResult, UsageWindow, Vendor } from './contracts.js';
 
 const labels = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
+const maxWindows = 32;
 
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 const percent = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 100;
 const safeName = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && name.length <= 128
   && !/[\x00-\x1f\x7f]/.test(name);
 
-function quotaWindows(value: unknown): Record<string, UsageWindow> {
+function quotaWindows(vendor: Vendor, value: unknown, limit = maxWindows - 3): Record<string, UsageWindow> {
   const quota = object(value);
   const windows: Record<string, UsageWindow> = {};
   if (quota?.status !== 'ok' || !Array.isArray(quota.windows)) return windows;
-  for (const value of quota.windows.slice(0, 29) as unknown[]) {
+  let size = 0;
+  for (const value of quota.windows as unknown[]) {
     const span = object(value);
-    if (!span || !safeName(span.name)) continue;
+    if (!span || !safeName(span.name) || (vendor === 'glm' && span.name === 'MCP')) continue;
     // Prefix quota names so they cannot collide with the three daily usage rows.
     const id = `quota_${span.name}`.slice(0, 128);
     const window: UsageWindow = { usedPercent: percent(span.usedPercent) ? span.usedPercent : null };
@@ -23,7 +26,9 @@ function quotaWindows(value: unknown): Record<string, UsageWindow> {
     }
     if (window.usedPercent === null && !window.valueLabel) continue;
     if (count(span.resetAt) && span.resetAt <= 8.64e15) window.resetAt = span.resetAt;
+    if (!Object.hasOwn(windows, id)) size++;
     windows[id] = window;
+    if (size === limit) break;
   }
   return windows;
 }
@@ -88,8 +93,7 @@ function project(key: string | null, quota: ResponseData, daily: ResponseData, k
   const rows = day && (day.days[day.today] === undefined ? {} : object(day.days[day.today]));
   const rejected = [quota.status, daily.status].some(status => status === 401 || status === 403);
   for (const vendor of vendors) {
-    const windows = quotaWindows(quota.data?.[vendor]);
-    if (vendor === 'glm') delete windows.quota_MCP;
+    const windows = quotaWindows(vendor, quota.data?.[vendor]);
     const q = object(quota.data?.[vendor]);
     // Host includes every configured vendor, including unavailable plans.
     // When that endpoint fails, retain the last model inventory and usage.
@@ -114,34 +118,56 @@ function project(key: string | null, quota: ResponseData, daily: ResponseData, k
     result[vendor] = { ok, configured, planLabel: notices.join(' · ') || null,
       ...(ok ? {} : { error: notices.join(' · ') }), usage: ok ? { windows } : null };
   }
-  return { result, overview, rejected };
+  return { result, overview };
 }
 
-function native(results: Record<Vendor, UsageResult>, configured: boolean, notices: string[], rejected = false): UsageResult {
-  const windows: Record<string, UsageWindow> = {};
-  const rows = vendors.filter(vendor => results[vendor].configured).map(vendor => {
-    const result = results[vendor];
-    const label = labels[vendor];
-    if (result.planLabel || result.error) notices.push(`${label}: ${result.planLabel || result.error}`);
-    // Keep every vendor's daily counts ahead of optional quota windows when the SDK limit is reached.
-    const entries = Object.entries(result.usage?.windows ?? {});
-    return entries.filter(([name]) => !name.startsWith('quota_'))
-      .concat(entries.filter(([name]) => name.startsWith('quota_')))
-      .map(([name, value]): [string, UsageWindow] => [`${label} · ${name.replace(/^quota_/, 'quota · ')}`.slice(0, 128), value]);
+// Separate digit groups with narrow non-breaking spaces. OpenChamber compacts
+// comma-grouped and ungrouped numbers; keep every digit and trailing zero.
+function balance(label: string, currency: string) {
+  const [units, fraction] = label.split(' ', 1)[0]!.split('.');
+  const whole = units!.replace(/\B(?=(\d{3})+(?!\d))/g, '\u202f');
+  const amount = fraction === undefined ? whole : `${whole}.${fraction.replace(/\d{3}(?=\d)/g, '$&\u202f')}`;
+  return currency === 'CNY' ? `¥${amount}` : `${amount} ${currency}`.slice(0, 128);
+}
+
+function native(quota: ResponseData, paired: boolean): UsageResult {
+  // No OpenCode credential is required. Reporting "not configured" would
+  // send users to the Providers screen instead of the extension's options.
+  if (!quota.data) {
+    const rejected = quota.status === 401 || quota.status === 403;
+    return {
+      ok: false, configured: true, usage: null,
+      error: rejected ? 'Gateway key rejected' :
+        paired ? 'Gateway quota unavailable.' : 'Set Gateway domain and API Key in Plugin options.',
+    };
+  }
+  const rows = (['glm', 'gpt', 'deepseek'] as const).map(vendor => {
+    const brand = labels[vendor];
+    // A native card has no daily rows. Read one extra window to detect overflow.
+    const windows = quotaWindows(vendor, quota.data?.[vendor], maxWindows + 1);
+    return Object.entries(windows).map(([key, window]): [string, UsageWindow] => {
+      const name = key.slice('quota_'.length);
+      if (window.valueLabel) window.valueLabel = balance(window.valueLabel, name);
+      if (name === '5h') window.windowSeconds = 18000;
+      if (name === 'weekly') window.windowSeconds = 604800;
+      const label = name === 'CNY' ? brand : `${brand} · ${name === 'weekly' ? '每周' : name}`;
+      return [label.slice(0, 128), window];
+    });
   });
-  for (let i = 0; i < Math.max(...rows.map(row => row.length)); i++) {
-    for (const row of rows) {
-      const entry = row[i];
-      if (entry && Object.keys(windows).length < 32) windows[entry[0]] = entry[1];
+  // Keep each vendor together, reserving at least one slot per later plan.
+  let free = maxWindows;
+  const windows: Record<string, UsageWindow> = {};
+  for (const [index, row] of rows.entries()) {
+    const reserve = rows.slice(index + 1).filter(group => group.length).length;
+    for (const [label, value] of row.slice(0, free - reserve)) {
+      windows[label] = value;
+      free--;
     }
   }
-  if (rows.reduce((total, row) => total + row.length, 0) > 32) notices.push('Showing first 32 usage windows');
-  const ok = Object.keys(windows).length > 0;
+  // An authoritative empty snapshot clears any previous quota reading.
   return {
-    ok, configured, planLabel: notices.join(' · ').slice(0, 128) || null,
-    ...(ok ? {} : { error: rejected ? 'Gateway key rejected' :
-      configured ? 'Gateway quota and usage unavailable.' : 'Set Gateway domain and API Key in Plugin options.' }),
-    usage: ok ? { windows } : null,
+    ok: true, configured: true, usage: { windows },
+    planLabel: rows.flat().length > maxWindows ? `Showing ${maxWindows} quota windows` : null,
   };
 }
 
@@ -149,14 +175,26 @@ function native(results: Record<Vendor, UsageResult>, configured: boolean, notic
 // response after completion or request quota just to refresh the heatmap.
 export function usageReader(
   key: string | null, signal = new AbortController().signal, fetchImpl: Fetch = fetch, targetURL = baseURL,
-  known: () => readonly Vendor[] = () => [],
+  known: () => readonly Vendor[] = () => [], diagnostics?: Diagnostics,
 ) {
   const pending = new Map<string, Promise<ResponseData>>();
   function read(path: string): Promise<ResponseData> {
     if (!key) return Promise.resolve({});
     const current = pending.get(path);
     if (current) return current;
-    const request = getJSON(path, key, signal, fetchImpl, targetURL).finally(() => pending.delete(path));
+    const request = getJSON(path, key, signal, fetchImpl, targetURL).then(response => {
+      if (diagnostics && response.data) {
+        if (path === '/quota') {
+          for (const vendor of vendors) {
+            const plan = object(response.data[vendor]);
+            if (plan?.status === 'unavailable') diagnostics.add(vendor, 'unavailable');
+            else if (plan?.status === 'ok' && !Object.keys(quotaWindows(vendor, plan)).length) diagnostics.add(vendor, 'invalid');
+          }
+        } else if (!ledger(response.data)) diagnostics.add('usage', 'invalid');
+        else if (response.data.unsaved === true) diagnostics.add('usage', 'unsaved');
+      } else if (response.status === 0) diagnostics?.add(path === '/quota' ? 'quota' : 'usage', 'unavailable');
+      return response;
+    }).finally(() => pending.delete(path));
     pending.set(path, request);
     return request;
   }
@@ -168,10 +206,7 @@ export function usageReader(
     async activity() { return activity((await read('/usage')).data); },
     async overview() { return (await snapshot()).overview; },
     async vendors() { return (await snapshot()).result; },
-    async native() {
-      const { result, overview, rejected } = await snapshot();
-      return native(result, !!key, overview.unsaved ? ['Usage not saved to disk'] : [], rejected);
-    },
+    async native() { return native(await read('/quota'), !!key); },
   };
 }
 

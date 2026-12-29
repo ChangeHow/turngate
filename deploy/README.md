@@ -71,6 +71,29 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 
 从受保护的进程环境启动 `bin/turngate-host`。本机入口和远端入口共享该进程和账本。看到 `relay connected` 表示控制连接已完成注册；本机 `/health` 正常不能证明远端路径已连通。
 
+## 本机管理命令
+
+`make host` 构建 `bin/turngate` 和 `bin/turngate-host`。将 `turngate` 放到 Host 用户的 `PATH`。管理命令只在 Host 本机运行，不增加管理端口。使用 SSH 时请分配交互终端（`ssh -t`）。
+
+### 已安装 LaunchAgent 的 macOS Host
+
+1. 在已解锁的 Host 终端运行 `turngate auth login`，选择厂商并输入凭据。也可直接运行 `turngate auth login glm`、`turngate auth login deepseek` 或 `turngate auth login gpt`。验证只读取所选厂商的额度或模型列表，不调用模型。
+2. 需要添加多家时，逐家选「仅保存，稍后启用」。`turngate auth list` 分别显示正式配置和待启用配置。重复登录同一家会替换它的凭据，保留其他已保存的厂商。
+3. 等正在生成的请求结束，运行 `turngate auth apply`，核对厂商后选「启用并重启」。也可以在最后一次登录时直接选「启用并重启」。只需配置一家。首次启用会结束临时试用，试用凭据不会迁移。
+4. 用 `turngate devices add "Work MBP"` 为设备签发 Key，在 Host 剪贴板或当前终端领取一次。查看设备用 `turngate devices list`；吊销用 `turngate devices rm` 交互选择，或用 `turngate devices remove "Work MBP"` 按名称确认。重名时核对 ID。仅同机配对用 `turngate devices add --local`。
+
+账号管理使用国内智谱 Coding Plan 的 `glm-5.4` 和 DeepSeek 按量 API 的 `deepseek-flash`。GPT 需要填写可用模型 ID，并选择 OpenAI API Key 或手动更新的 Codex Access Token。访问令牌过期后重新登录。macOS 钥匙串命令对编码后的整行有 4095 字节限制，凭据过长时会拒绝写入。
+
+切换前 CLI 校验安装文件，并检查运行中 Host 的账本是否已落盘。重启后只核对本机模型目录，远端连接另看 `turngate logs`。切换失败时 CLI 会尝试还原原配置；若此前使用临时试用，需要通过原试用入口重新绑定。
+
+### 自行部署
+
+`make host` 只构建二进制。直接启动 Host 时按[本机接入](../README.md#本机接入)提供厂商凭据。为 CLI 设置与 Host 一致的 `GATEWAY_KEY_DIR`、`USAGE_FILE` 和 `GATEWAY_LOG_DIR` 后，可使用 `devices`、`usage` 和 `logs`。旧版 `turngate-host keys` 与 `turngate-host usage` 仍可用。
+
+`turngate auth` 需要另行配置 macOS 用户级 LaunchAgent 和启动器。CLI 从 `~/Library/Application Support/Turngate/settings.json`（`0600`）读取 `label`、`local_port`、`domain`、`control` 和 `checksums`。安装目录权限为 `0700`，`checksums` 按相对路径记录 `bin/start.py`、`bin/turngate-host` 等安装文件的 SHA-256。启动器需使用同一目录下的 `devices/`、`usage.json` 和 `diagnostics/`，并由 LaunchAgent 在退出后重新拉起。
+
+钥匙串服务名使用 LaunchAgent 的 `label`。启用远端连接时，`registration` 存放独立的 Relay 注册凭据。`providers-pending` 用于暂存，`providers-v2` 用于正式配置。启动器只在正式配置存在时向 Host 传入 `GATEWAY_KEYCHAIN_SERVICE=<label>`，由 Host 读取正式账号；此时不再混用环境中的厂商凭据。不要把凭据写入 `settings.json` 或 LaunchAgent plist。
+
 ## 设备
 
 在 Host 上执行以下管理命令。无需开放管理端口。命令和运行中的 Host 必须使用同一个 `GATEWAY_KEY_DIR` 绝对路径。首次配置时，在 Host 的启动环境中也设置该变量，移除 `GATEWAY_KEYS`，再启动 Host。目录中没有设备记录时拒绝所有设备，仍可在 Host 本机管理。
@@ -94,6 +117,8 @@ Host 为每台设备保存一个 `0600` 文件，仅含标签、签发时间和�
 先检查模型发现、额度和 Usage。在允许消耗真实额度后，再发一次最短模型请求，核对 `Calls`、`Measured` 和缓存输入。查询额度失败与模型调用失败应分别排查。用 `SIGUSR1` 读取 Relay [传输计数](../protocol/README.md#relay-与-host)，不要记录包体或请求头。
 
 ## Host 用量与诊断
+
+使用本机管理命令时，`turngate usage` 查看今日和累计用量，`turngate logs` 查看最近 30 行，`turngate logs -f` 持续跟踪。设备端可在侧栏[预览并复制诊断报告](../connector/README.md#诊断与反馈)。
 
 在 Host 终端设置和服务相同的 `USAGE_FILE`，执行 `./bin/turngate-host usage`。命令只读已落盘的账本，按厂商和全部设备合计，分别列出今天和历史累计的调用、失败、中断、计量次数及输入、输出、缓存 Token。缓存已计入输入，中断已计入失败。此命令无需设备 Key，也不会访问厂商。
 

@@ -5,6 +5,7 @@ export type UnknownObject = Record<string, unknown>;
 
 export interface UsageWindow {
   usedPercent: number | null;
+  windowSeconds?: number;
   resetAt?: number;
   valueLabel?: string;
   value?: { kind: 'requests'; count: number };
@@ -57,6 +58,7 @@ export interface Activity {
 }
 
 export interface PageResponses {
+  '/diagnostics': { instances: number; report: string };
   '/status': ModelStatus;
   '/refresh': ModelStatus;
   '/edit': ModelStatus;

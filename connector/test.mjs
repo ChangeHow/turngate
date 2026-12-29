@@ -13,6 +13,7 @@ import { registerProviders } from './dist/plugin/models.js';
 import { activity, readNativeUsage, readUsage, usageReader } from './dist/usage.js';
 import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
+import { Diagnostics } from './dist/diagnostics.js';
 
 const key = 'synthetic-device-key-01234567890123456789';
 const routes = [
@@ -241,16 +242,23 @@ test('catalog rejects duplicate, malformed or key-bearing IDs before client conf
   assert.throws(() => catalog([{ ...routes[0], id: 'gpt-' + key }], key), { message: 'Invalid model ID' });
 });
 
-test('native usage flags unsaved counts, interruptions and negative balances', async () => {
+test('unsaved counts and interruptions stay in the panel; native Usage reads only quota', async () => {
   const daily = structuredClone(usage);
   daily.unsaved = true;
   daily.days[daily.today].gpt.Interrupted = 1;
   const balances = structuredClone(quota);
   balances.deepseek.windows[0].balance = '-0.01';
-  const card = await readNativeUsage(key, signal(), fixtureFetch({ '/usage': daily, '/quota': balances }));
-  assert.match(card.planLabel, /^Usage not saved to disk/);
-  assert.match(card.usage.windows['GPT · today'].valueLabel, /1 failed \(1 interrupted\)/);
-  assert.equal(card.usage.windows['DeepSeek · quota · CNY'].valueLabel, '-0.01 CNY');
+  const observed = [];
+  const reader = usageReader(key, signal(), fixtureFetch({ '/usage': daily, '/quota': balances }, observed));
+  const card = await reader.native();
+  assert.deepEqual(observed.map(request => request.url), [`${baseURL}/quota`]);
+  assert.deepEqual(Object.keys(card.usage.windows), ['GPT · 5h', 'GPT · 每周', 'DeepSeek']);
+  assert.equal(card.usage.windows.DeepSeek.valueLabel, '¥-0.01');
+  assert.equal(card.planLabel, null);
+  const overview = await reader.overview();
+  assert.equal(overview.unsaved, true);
+  assert.equal(overview.today.Failures, 1);
+  assert.equal(overview.today.Interrupted, 1);
 });
 
 test('53-week activity uses Host dates and distinguishes unknown, idle and partially measured days', () => {
@@ -284,16 +292,15 @@ test('page and Usage share only pending reads, filter inactive plans and retain 
   const [overview, card, calendar] = await Promise.all([reader.overview(), reader.native(), reader.activity()]);
   assert.deepEqual(observed.map(request => request.url).sort(), [`${baseURL}/quota`, `${baseURL}/usage`]);
   assert.deepEqual(overview.quotas.map(q => [q.label, q.status]), [['GLM', 'unavailable'], ['DeepSeek', 'ok']]);
-  assert.equal(Object.keys(card.usage.windows).some(k => k.startsWith('GPT')), false);
-  assert.equal(card.usage.windows['GLM · today'].value.count, 2);
+  assert.deepEqual(Object.keys(card.usage.windows), ['DeepSeek']);
   assert.deepEqual(overview.today, { Calls: 5, Failures: 2, Interrupted: 1, Measured: 4, Input: 140, Output: 25, Cached: 40 });
   assert.deepEqual(calendar.days.at(-1), { date: daily.today, known: true, value: 5, tokens: null });
   delete daily.days[daily.today].gpt;
   assert.equal((await reader.activity()).days.at(-1).tokens, 45);
   assert.deepEqual(observed.slice(2).map(request => request.url), [`${baseURL}/usage`]);
   plans.glm = { status: 'ok', windows: [{ name: '5h', usedPercent: 0 }] };
-  assert.equal((await reader.native()).usage.windows['GLM · quota · 5h'].usedPercent, 0);
-  assert.equal(observed.length, 5);
+  assert.equal((await reader.native()).usage.windows['GLM · 5h'].usedPercent, 0);
+  assert.equal(observed.length, 4);
 });
 
 test('a quota outage retains discovered vendors; rejected pairing never exposes upstream errors', async () => {
@@ -303,8 +310,8 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   const overview = await reader.overview();
   assert.deepEqual(overview.quotas, [{ label: 'DeepSeek', status: 'unavailable', windows: {} }]);
   const card = await reader.native();
-  assert.equal(card.usage.windows['DeepSeek · today'].value.count, 0);
-  assert.equal(card.planLabel, 'DeepSeek: Quota unavailable');
+  assert.equal(card.usage, null);
+  assert.equal(card.error, 'Gateway quota unavailable.');
   const denied = await readNativeUsage(key, signal(), async () => new Response('upstream details', { status: 403 }));
   assert.equal(denied.error, 'Gateway key rejected');
   assert.equal(denied.usage, null);
@@ -313,23 +320,33 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
 
 test('page and native Usage keep reported windows and exact balances, excluding GLM MCP', async () => {
   const plans = {
-    gpt: { status: 'ok', windows: [{ name: 'weekly', usedPercent: 100 }] },
+    gpt: { status: 'ok', windows: [{ name: 'weekly', usedPercent: 100, resetAt: 1700000000123 }] },
     glm: { status: 'ok', windows: [{ name: 'MCP', usedPercent: 1 }, { name: '5h', usedPercent: 0 }, { name: 'weekly', usedPercent: 49 }] },
     deepseek: { status: 'ok', windows: [{ name: 'CNY', balance: '-0.01' }, { name: 'USD', balance: '0.00' }] },
   };
   const reader = usageReader(key, signal(), fixtureFetch({ '/quota': plans }));
   const [page, native] = await Promise.all([reader.overview(), reader.native()]);
   assert.deepEqual(page.quotas, [
-    { label: 'GPT', status: 'ok', windows: { quota_weekly: { usedPercent: 100 } } },
+    { label: 'GPT', status: 'ok', windows: { quota_weekly: { usedPercent: 100, resetAt: 1700000000123 } } },
     { label: 'GLM', status: 'ok', windows: { quota_5h: { usedPercent: 0 }, quota_weekly: { usedPercent: 49 } } },
     { label: 'DeepSeek', status: 'ok', windows: {
       quota_CNY: { usedPercent: null, valueLabel: '-0.01 CNY' }, quota_USD: { usedPercent: null, valueLabel: '0.00 USD' },
     } },
   ]);
-  assert.equal(native.usage.windows['GLM · quota · MCP'], undefined);
-  assert.equal(native.usage.windows['GLM · quota · weekly'].usedPercent, 49);
+  assert.deepEqual(native.usage.windows, {
+    'GLM · 5h': { usedPercent: 0, windowSeconds: 18000 },
+    'GLM · 每周': { usedPercent: 49, windowSeconds: 604800 },
+    'GPT · 每周': { usedPercent: 100, resetAt: 1700000000123, windowSeconds: 604800 },
+    DeepSeek: { usedPercent: null, valueLabel: '¥-0.01' },
+    'DeepSeek · USD': { usedPercent: null, valueLabel: '0.00 USD' },
+  });
+  plans.deepseek.windows[0].balance = '12840.75';
+  assert.equal((await reader.native()).usage.windows.DeepSeek.valueLabel, '¥12\u202f840.75');
   plans.glm.windows = [plans.glm.windows[0]];
   assert.deepEqual((await reader.overview()).quotas[1], { label: 'GLM', status: 'unavailable', windows: {} });
+  plans.gpt = { status: 'unsupported' };
+  plans.deepseek = { status: 'unavailable' };
+  assert.deepEqual((await reader.native()).usage.windows, {});
 });
 
 test('generic quota windows and uppercase usage counts preserve healthy vendors through partial quota failure', async () => {
@@ -370,6 +387,9 @@ test('independent endpoint failure, unsupported quota, empty ledger and rejected
   assert.equal(JSON.stringify(denied).includes('raw key error'), false);
   const unconfigured = await readUsage(null, signal(), () => { assert.fail('Unconfigured key must not make network calls'); });
   assert.equal(unconfigured.gpt.configured, false);
+  const native = await readNativeUsage(null);
+  assert.equal(native.configured, true);
+  assert.match(native.error, /Plugin options/);
 });
 
 test('generic names, percent zero, millisecond resets and SDK size bounds', async () => {
@@ -391,15 +411,21 @@ test('generic names, percent zero, millisecond resets and SDK size bounds', asyn
   assert.equal(windows.quota_bad, undefined);
   assert.ok(Object.keys(windows).length <= 32);
   const native = await readNativeUsage(key, signal(), fixtureFetch());
-  assert.equal(native.usage.windows['GPT · quota · 5h'].usedPercent, 10);
-  assert.equal(native.usage.windows['DeepSeek · quota · CNY'].valueLabel, '10.00 CNY');
-  assert.equal(native.usage.windows['GLM · today'].value.count, 0);
-  assert.match(native.planLabel, /GLM: Quota unavailable/);
+  assert.deepEqual(native.usage.windows['GPT · 5h'], { usedPercent: 10, windowSeconds: 18000, resetAt: 1700000000000 });
+  assert.equal(native.usage.windows.DeepSeek.valueLabel, '¥10.00');
   const collision = await readNativeUsage(key, signal(), fixtureFetch({
     '/quota': { gpt: { status: 'ok', windows: [{ name: 'today', usedPercent: 55 }] } },
   }));
-  assert.equal(collision.usage.windows['GPT · today'].value.count, 3);
-  assert.equal(collision.usage.windows['GPT · quota · today'].usedPercent, 55);
+  assert.deepEqual(collision.usage.windows['GPT · today'], { usedPercent: 55 });
+  const many = { status: 'ok', windows: Array.from({ length: 40 }, (_, i) => ({ name: `custom-${i}`, usedPercent: i })) };
+  const single = await readNativeUsage(key, signal(), fixtureFetch({ '/quota': { glm: many } }));
+  assert.equal(Object.keys(single.usage.windows).length, 32);
+  assert.match(single.planLabel, /32/);
+  const capped = await readNativeUsage(key, signal(), fixtureFetch({ '/quota': { gpt: many, glm: many, deepseek: quota.deepseek } }));
+  assert.equal(Object.keys(capped.usage.windows).length, 32);
+  assert.equal(capped.usage.windows['GPT · custom-0'].usedPercent, 0);
+  assert.equal(capped.usage.windows.DeepSeek.valueLabel, '¥10.00');
+  assert.match(capped.planLabel, /32/);
 });
 
 test('service authenticates page and Usage requests and forwards only the fields needed by each action', async () => {
@@ -429,18 +455,36 @@ test('service authenticates page and Usage requests and forwards only the fields
     const fields = { id: 'glm-test', name: 'Work', context: 16000 };
     const request = { method: 'POST', body: JSON.stringify({ ...input, ...fields }) };
     assert.equal((await fetch(url + '/edit', request)).status, 401);
-    for (const path of ['/status', '/refresh', '/overview', '/activity', '/edit']) {
+    for (const path of ['/status', '/refresh', '/overview', '/activity', '/edit', '/diagnostics']) {
       const res = await fetch(url + path, { ...request, headers: { authorization: `Bearer ${token}` } });
       assert.equal(res.status, 200);
       assert.deepEqual(bodies.at(-1), [path, path === '/edit' ? fields : {}]);
     }
-    assert.equal(bodies.length, 6);
+    assert.equal(bodies.length, 7);
     assert.equal((await readFile(join(dir, entry), 'utf8')).includes(token), false);
   } finally {
     if (service) await new Promise(resolve => service.close(resolve));
     await closeIPC?.();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('diagnostics aggregate only classified counters across live locations, even with unexpected IPC fields', async t => {
+  const dir = await temp();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const duration of [30, 70]) {
+    const diagnostics = new Diagnostics();
+    diagnostics.add('chat', 'reset', 502, duration);
+    const { counters } = diagnostics.snapshot();
+    t.after(await listen(dir, async () => ({ counters: [
+      { ...counters[0], message: key }, { ...counters[0], scope: key }, { ...counters[0], outcome: key },
+      { ...counters[0], status: key }, { ...counters[0], last: key },
+    ] })));
+  }
+  const data = await call(dir, {}, '/diagnostics');
+  assert.equal(data.instances, 2);
+  assert.match(data.report, /chat \| reset \| 502 \| 2 \| 50\/70/);
+  assert.ok(!JSON.stringify(data).includes(key));
 });
 
 test('Usage remains available after closing either workspace and skips an orphaned IPC socket', async t => {
@@ -518,7 +562,10 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     }
     const bridgeDir = join(dir, 'guest-data', 'turngate-connector');
     const data = await call(bridgeDir, { v: 1, method: 'usage.read', provider: quotaProvider });
-    assert.equal(data.data.usage.windows['DeepSeek · quota · CNY'].valueLabel, '10.00 CNY');
+    assert.equal(data.data.usage.windows.DeepSeek.valueLabel, '¥10.00');
+    const report = await call(bridgeDir, {}, '/diagnostics');
+    assert.match(report.report, /glm \| unavailable/);
+    for (const secret of [key, localToken, target, '10.00 CNY', '¥10.00', 'glm-test']) assert.ok(!report.report.includes(secret));
     assert.equal((await readdir(bridgeDir)).length, 1);
     assert.ok(observed.every(({ url }) => [`${target}/models`, `${target}/quota`, `${target}/usage`].includes(url)));
     assert.ok(observed.every(({ options }) => options.headers.authorization === `Bearer ${key}`));
@@ -660,8 +707,8 @@ test('transport options and original device key bind discovery, native providers
     context.transforms[0]({ get: () => undefined, add: provider => providers.push(provider) });
     assert.ok(providers.every(provider => provider.info.settings.baseURL === targetURL && provider.models.length === 1));
     const native = await call(join(dir, 'guest-data', 'turngate-connector'), { v: 1, method: 'usage.read', provider: quotaProvider });
-    assert.equal(native.data.usage.windows['GPT · today'].value.count, 3);
-    assert.deepEqual(observed.map(entry => entry.url).sort(), ['/models', '/quota', '/usage'].map(path => `${targetURL}${path}`).sort());
+    assert.equal(native.data.usage.windows['GPT · 5h'].usedPercent, 10);
+    assert.deepEqual(observed.map(entry => entry.url).sort(), ['/models', '/quota'].map(path => `${targetURL}${path}`).sort());
     assert.ok(observed.every(entry => entry.options.headers.authorization === `Bearer ${key}`));
     await cleanup();
     await cleanup();
@@ -721,11 +768,12 @@ test('dist is a standalone executable extension with no runtime dependencies or 
     const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
     for (const field of ['scripts', 'dependencies', 'devDependencies']) assert.equal(manifest[field], undefined);
     assert.deepEqual((await readdir(dir)).sort(), [
-      'bridge.js', 'compat', 'compression.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
+      'bridge.js', 'compat', 'compression.js', 'diagnostics.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
       'page', 'turngate.svg', 'turngate-compress', 'THIRD_PARTY_NOTICES',
     ].sort());
-    const { page, panel, providerLogos } = manifest.openchamber.contributes;
-    const html = await readFile(join(dir, page.entry), 'utf8');
+    const { panel, providerLogos } = manifest.openchamber.contributes;
+    assert.deepEqual(Object.keys(manifest.openchamber.contributes).sort(), ['opencodePlugin', 'panel', 'providerLogos', 'quota', 'service']);
+    const html = await readFile(join(dir, panel.entry), 'utf8');
     assert.match(html, /<title>Turngate<\/title>/);
     for (const [, asset] of html.matchAll(/(?:href|src)="\.\/([^"]+)"/g)) {
       assert.ok((await stat(join(dir, 'page', asset))).size > 0);
