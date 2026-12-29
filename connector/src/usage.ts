@@ -72,7 +72,8 @@ export function activity(data?: UnknownObject): Activity {
     const date = new Date(day.end - (length - 1 - index) * 86_400_000).toISOString().slice(0, 10);
     const sum = date < first && date !== day.today ? null : totals(day.days[date]);
     return { date, known: !!sum, value: sum?.Calls ?? 0,
-      tokens: sum && sum.Measured === sum.Calls ? sum.Input + sum.Output : null };
+      tokens: sum && (sum.Measured || !sum.Calls) ? sum.Input + sum.Output : null,
+      ...(sum && sum.Measured > 0 && sum.Measured < sum.Calls ? { measured: sum.Measured } : {}) };
   });
   return { days };
 }
@@ -212,7 +213,10 @@ export function usageReader(
     return request;
   }
   return {
-    async activity() { return activity((await read('/usage')).data); },
+    async activity() {
+      const { data } = await read('/usage');
+      return { ...activity(data), summary: today(data) };
+    },
     async today() { return today((await read('/usage')).data); },
     async quotas() { return quotas(await read('/quota'), known()); },
     async vendors() {

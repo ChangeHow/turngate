@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { test } from 'node:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
@@ -9,7 +9,7 @@ import { getJSON } from '../connector/dist/gateway.js';
 import { catalog } from '../connector/dist/compat/catalog.js';
 import { openCode } from '../connector/dist/compat/opencode.js';
 import { openTransport } from '../connector/dist/transport.js';
-import { readUsage } from '../connector/dist/usage.js';
+import { readUsage, usageReader } from '../connector/dist/usage.js';
 import { cluster, eventually, get, json, total } from './cluster.mjs';
 
 const chat = '/chat/completions';
@@ -256,6 +256,54 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.deepEqual((await usage(c)).days, days);
 });
 
+test('an existing Connector keeps its history when Host adds Codex model and tier accounting', async t => {
+  const previous = new Date();
+  previous.setDate(previous.getDate() - 2);
+  const date = [previous.getFullYear(), previous.getMonth() + 1, previous.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+  const history = { [date]: {
+    gpt: { Calls: 2, Failures: 2, Measured: 0, Input: 0, Output: 0, Cached: 0, Bytes: 800 },
+    deepseek: { Calls: 1, Failures: 0, Measured: 1, Input: 20, Output: 3, Cached: 10, Bytes: 50 },
+  } };
+  const c = await cluster({ history, managed: true, paired: true });
+  t.after(c.close);
+  const plugin = usageReader(c.key, undefined, fetch, c.baseURL);
+  const day = async () => (await plugin.activity()).days.find(d => d.date === date);
+  const old = await day();
+  assert.deepEqual(old, { date, known: true, value: 3, tokens: 23, measured: 1 });
+  await json(c.baseURL, '/models', c.key);
+  const quota = await json(c.baseURL, '/quota', c.key);
+  const resetAt = quota.gpt.windows[0].resetAt;
+  assert.ok(resetAt > Date.now());
+  assert.deepEqual(quota.gpt, { status: 'ok', windows: [{ name: 'weekly', usedPercent: 37.5, resetAt }] });
+  for (const speed of [{}, { service_tier: 'priority' }]) {
+    const res = await post(c, body({ model: 'gpt-6.1-terra', ...speed }), '/responses');
+    assert.match(await res.text(), /response.completed/);
+  }
+  const current = await plugin.today();
+  assert.deepEqual(current, { today: { Calls: 2, Measured: 2, Failures: 0, Interrupted: 0, Input: 200, Output: 4, Cached: 20 }, unsaved: false });
+  assert.equal((await stats(c)).requests, 2);
+  await c.restartHost();
+  assert.deepEqual(await day(), old);
+  assert.deepEqual((await plugin.activity()).summary, current);
+  assert.deepEqual(await plugin.today(), current);
+  const snapshot = await usage(c);
+  assert.deepEqual(Object.keys(snapshot).sort(), ['days', 'today', 'unsaved']);
+  assert.deepEqual(total(snapshot.days, 'gpt'), {
+    Calls: 4, Measured: 2, Failures: 2, Interrupted: 0, Input: 200, Output: 4, Cached: 20,
+    Bytes: 800 + snapshot.days[snapshot.today].gpt.Bytes,
+  });
+  const details = c.report('--plan', 'prolite');
+  for (const tier of ['standard', 'fast']) {
+    assert.ok(details.replace(/\s+/g, ' ').includes(`All time gpt codex Pro 100 (prolite) gpt-6.1-terra ${tier} 1 0 0 1 100 2 10 102`));
+  }
+  assert.match(details, /weekly: 37\.5% used/);
+  assert.match(c.report('--quota-week', '--plan', 'prolite'), /Completed minutes: \[.*\)\n[\s\S]*Codex week\s+Total/);
+  assert.match(details, /Unattributed calls on these dates excluded: 2\b/);
+  assert.match(c.report('--by', 'model', '--plan', 'prolite'), /All time\s+gpt\s+codex\s+Pro 100 \(prolite\)\s+gpt-6\.1-terra\s+-\s+2\s+0\s+0\s+2\s+200\s+4\s+20\s+204/);
+  assert.match(c.report('--by', 'provider'), /All time\s+gpt\s+unattributed\s+-\s+-\s+-\s+2\s+2\s+0\s+0\s+-/);
+  assert.match(c.manage('usage'), /All time\s+gpt\s+4\s+2\s+0\s+2\s+200\s+4\s+20/);
+});
+
 test('zstd negotiation reaches Host over the Relay and invalid frames never reach the vendor or ledger', async t => {
   const c = await cluster();
   t.after(c.close);
@@ -303,6 +351,7 @@ test('native tool arguments arrive before completion, in order, and only usage r
     });
     const res = await post(c, request, gpt ? '/responses' : chat);
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'text/event-stream');
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let stream = '';
     while (!stream.endsWith('\n\n') || !stream.includes('{\\"path\\":')) {
@@ -337,8 +386,15 @@ test('native tool arguments arrive before completion, in order, and only usage r
     });
   }
   assert.equal((await stats(c)).requests, 3);
-  const saved = await readFile(c.ledger, 'utf8');
-  for (const text of ['turngate-fixture.txt', 'read', 'fixture-only', 'call_1', c.key]) assert.ok(!saved.includes(text));
+  const { firstHTTP, measuredFallback } = await c.restartHost();
+  assert.ok(firstHTTP > 0);
+  assert.equal(measuredFallback, 1);
+  const dir = `${c.ledger}.d`;
+  const files = [c.ledger, ...(await readdir(dir)).map(name => `${dir}/${name}`)];
+  for (const path of files) {
+    const saved = await readFile(path, 'utf8');
+    for (const text of ['turngate-fixture.txt', 'read', 'fixture-only', 'call_1', 'fixture-vendor-only', c.key]) assert.ok(!saved.includes(text));
+  }
 });
 
 test('invalid inputs stay local; upstream rejection and cut streams are never replayed', async t => {

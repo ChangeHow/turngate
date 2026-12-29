@@ -19,12 +19,12 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 
 # 在 OpenChamber 安装
 
-Connector `0.2.3` 缓存模型目录，首次连接失败后自动重试并恢复模型选择器。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
+Connector `0.2.4` 同步刷新每日调用和今日统计，展示部分计量的 Token、计量覆盖次数和已记录的缓存命中率。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.3` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.4` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.3
+https://github.com/ChangeHow/turngate.git#v0.2.4
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
@@ -69,7 +69,7 @@ make check
 
 上表的 `CODEX_ACCESS_TOKEN` 是静态凭据，过期后需更新并重启 Host。通过 `turngate auth login` 登录的 Codex Legacy 由 Host 自动续期。订阅授权失败时不会自动改用按量 API。不要把密钥写入仓库、启动命令、日志或聊天。
 
-接入真实订阅前先核对厂商允许的客户端和使用方式。智谱将 OpenCode 列为支持工具，同时限制套餐的使用范围。腾讯云对个人中继的答复只涉及 VPS 用途，不能替代厂商对自建网关的许可。Codex 的订阅端点和额度接口也尚未通过真实账号验证。详见[套餐使用边界](DESIGN.md#套餐使用边界)。
+接入真实订阅前先核对厂商允许的客户端和使用方式。智谱将 OpenCode 列为支持工具，同时限制套餐的使用范围。腾讯云对个人中继的答复只涉及 VPS 用途，不能替代厂商对自建网关的许可。详见[套餐使用边界](DESIGN.md#套餐使用边界)。
 
 # 接口与统计
 
@@ -79,12 +79,14 @@ make check
 - `GET /v1/quota`：逐家查询真实额度来源，分别返回可用、暂时失败或不支持。余额和百分比不从 token 估算。
 - `GET /v1/usage`：所有设备按 Host 本地日期和厂商汇总。`Cached` 包含在 `Input` 内，`Interrupted` 包含在 `Failures` 内，`Calls - Measured` 为缺少完整 token 数据的次数。
 
-账本默认位于启动目录的 `.state/usage.json`，只允许一个 Host 进程写入。`unsaved: true` 表示最新计数尚未确认落盘；修复写入条件后，下一次成功写入会补齐内存中的计数。此前重启可能丢失这些计数。
+在 Host 上用 `turngate usage --by provider` 区分订阅和按量 API。要看 Pro 100 在本次周额度窗口内经 Turngate 调用了哪些模型，先在侧栏刷新额度，再运行 `turngate usage --plan prolite --quota-week --by model`。报表单列账号共享额度和经本网关计量的 Token。速度档位、时间范围和缺失数据的口径见 [Host 用量与诊断](deploy/README.md#host-用量与诊断)。
+
+日账本默认位于启动目录的 `.state/usage.json`，分钟汇总和最近一次 Codex 额度快照在旁边的 `usage.json.d/`。两者一起备份，只允许一个 Host 进程写入。`unsaved: true` 表示最新用量尚未确认落盘；修复写入条件后，下一次成功写入会补齐内存中的计数。此前重启可能丢失这些计数。
 
 Turngate 不保存请求、响应、工具参数、附件、请求头或厂商错误正文。宿主的正常会话历史、凭据保险库及厂商自身的数据保留策略各自独立。GPT 请求强制 `store:false`，不接受后台任务或托管会话写入。详见[架构与边界](DESIGN.md)及[三端协议](protocol/README.md)。
 
 # 试用范围
 
-已在隔离的 OpenChamber Web 与托管 OpenCode 上完成 `glm-5.4`（国内智谱 Coding Plan）和 `deepseek-flash`（按量 API）的真实 Max 长对话，对齐 14 次调用的输入、输出及缓存。GPT/Codex 仅验证了合成上游。
+已在隔离的 OpenChamber Web 与托管 OpenCode 上完成 `glm-5.4`（国内智谱 Coding Plan）和 `deepseek-flash`（按量 API）的真实 Max 长对话，对齐 14 次调用的输入、输出及缓存。另经公网 Relay 对照三家真实模型：Host 为 Codex 补齐会话头后，`gpt-6.1-terra` 的两次续接均命中 99.47%，三轮流式用量与账本一致。样本和限制见[缓存对照](bench/README.md#公网缓存对照)。
 
 另用合成上游经腾讯云 3 Mbps VPS 测试 Go zstd。1.48 MB 的标准库源码压至约 358 KB。两轮短测中，单路连续提交、双路同步、四路同步在 2 秒内收到首个完整 SSE 事件的请求分别为 **16/19、9/22、0/12**。四路各错开 1 秒时为 12/12。该测量含 SSH 转发，不含厂商推理。详见[压缩配置、性能与验收](bench/README.md)。

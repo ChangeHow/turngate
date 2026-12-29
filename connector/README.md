@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.3` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.4` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.3
+https://github.com/ChangeHow/turngate.git#v0.2.4
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -42,11 +42,11 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 # 侧栏
 
-四个区域各有刷新按钮。刷新任一区域时，其余区域仍可操作。
+打开侧栏或重新显示面板时立即刷新统计和厂商额度。面板可见时，每 30 秒刷新一次用量，每 5 分钟刷新一次额度。隐藏时暂停这两项定时刷新。四个区域都保留手动刷新按钮；点击「每日调用」或「今日统计」旁的按钮会同时更新这两块，额度和模型列表可独立刷新。
 
-- **每日调用**：按 Host 的日期展示近 53 周，从周日开始。加载中和空账本也显示热力图，刷新失败时保留上次图表。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。某天缺少完整计量时隐藏该日的 Token 总数。单独刷新热力图只读账本。
+- **每日调用**：按 Host 的日期展示近 53 周，从周日开始。加载中和空账本也显示热力图，刷新失败时保留上次图表。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。只有部分调用返回用量时，悬停可查看已计量的 Token 和覆盖次数。当天有调用但全部缺少用量时显示「Token 未计量」。
 - **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。侧栏和原生 Usage 均隐藏 GLM MCP。DeepSeek 显示厂商返回的账户余额和币种。
-- **今日统计**：四项分别是调用次数、输入与输出 Token、缓存读取和已计量调用。数据来自经过 Host 的所有设备，缓存已包含在输入中。未计量调用不会补算，Host 有未落盘计数时显示提示。这里的数字不能代表整个厂商账号的历史用量。
+- **今日统计**：显示调用次数、已计量的 Token 总数及输入输出、缓存读取和已计量调用。缓存命中率按所有设备已记录的缓存读取 Token 除以已计量输入 Token 计算，缓存已包含在输入中。厂商可能省略缓存字段，比例可能偏低；没有输入或没有记录到命中时显示「—」。未计量调用不会补算，Host 有未落盘计数时显示提示。
 - **可用模型**：列表用 K、M、B 缩写上下文和输出上限，例如 `1,048,576` 显示为 `1.049M`。点铅笔可查看精确值、修改显示名称或收紧上下文上限。上限须在原模型的输出上限和上下文上限之间。恢复默认会清除名称和上下文覆盖；眼睛按钮单独控制选择器可见性。设置只影响本设备上的工作区，原始模型 ID、品牌、路由和历史统计保持不变。
 
 ## 导出日志
@@ -89,7 +89,7 @@ Host 的 `GET /v1/models` 统一返回模型 ID、厂商和原生协议路径。
 - 模型发现和 Usage 读取 `GET /v1/models`、`GET /v1/quota`、`GET /v1/usage`。模型请求走 `POST /v1/responses` 或 `POST /v1/chat/completions`。Connector 不直接访问厂商，禁止重定向和模型 POST 重试。
 - `/v1/quota` 使用统一结构：每个厂商为 `{status, windows}`，`status` 是 `ok`、`unsupported` 或 `unavailable`；窗口使用 `name`、可选 `usedPercent`、可选毫秒 `resetAt`、可选字符串 `balance`。窗口名不限于 `5h`、`weekly` 或货币名。
 - `/v1/usage` 使用 Host 的 `{today, unsaved, days}` 和大写 `Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached`、`Bytes`。日历和今日汇总包含所有设备的调用。
-- 每日调用和今日统计分别读取 `/v1/usage`，厂商额度和原生 Usage 只请求 `/v1/quota`，刷新模型只请求 `/v1/models`。同一插件实例合并正在进行的同类读取，不缓存已完成的额度或账本响应。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
+- 每日调用和今日统计共用一次 `/v1/usage` 读取，厂商额度和原生 Usage 只请求 `/v1/quota`，刷新模型只请求 `/v1/models`。同一插件实例合并正在进行的同类读取，不缓存已完成的额度或账本响应。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
 - 配对密钥只通过 OpenChamber 的 secret option 交付给插件。不要把它填进 OpenCode 的 Provider settings、原生 integration key 或明文配置。原生适配器使用随机环境变量引用临时令牌，令牌仅允许该实例的模型 POST，不能读取用量或访问 Host。Shell 创建钩子移除这些临时变量，卸载时插件清除自己的变量。
 - 扩展不保存用量、提示词、输出、工具参数或上游错误。宿主数据目录内的扩展登记只含私有 IPC socket 的位置，`models.json` 只含模型偏好，均使用 `0600` 权限。
 
@@ -116,7 +116,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.3 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.4 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -34,8 +34,9 @@ function run(dir, command, args, env) {
   const proc = spawn(join(bin, command), args, {
     cwd: dir, env: { ...env, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const state = { connected: 0 };
-  const exited = once(proc, 'exit').then(([code]) => { state.exited = true; return code; });
+  const state = { connected: 0, firstHTTP: 0, measuredFallback: 0 };
+  // The final diagnostic window is flushed during shutdown. Wait for stdio too.
+  const exited = once(proc, 'close').then(([code]) => { state.exited = true; return code; });
   for (const stream of [proc.stdout, proc.stderr]) {
     createInterface({ input: stream }).on('line', line => {
       const addr = '127\\.0\\.0\\.1:\\d+';
@@ -46,6 +47,10 @@ function run(dir, command, args, env) {
       const up = line.match(new RegExp(`fixture upstream on (${addr})$`));
       if (up) state.up = `http://${up[1]}`;
       if (line.endsWith('relay connected')) state.connected++;
+      const first = line.match(/event=relay_first_http vendor=- status=0 count=(\d+) /);
+      if (first) state.firstHTTP += Number(first[1]);
+      const fallback = line.match(/event=completed vendor=gpt status=200 .* via=relay provider=codex .* format=sse_fallback stage=terminal .* measured=(\d+) /);
+      if (fallback) state.measuredFallback += Number(fallback[1]);
       if (/^\d+( \d+){4}$/.test(line)) state.metrics = line.split(' ').map(Number);
     });
   }
@@ -69,7 +74,7 @@ function run(dir, command, args, env) {
   };
 }
 
-export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false } = {}) {
+export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false, history } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'turngate-'));
   let host, relay, transport, control, data;
   const close = async () => {
@@ -84,6 +89,10 @@ export async function cluster({ production = false, via = address => address, mo
     const outer = identity(dir, 'relay');
     const common = { RELAY_KEY: secret() };
     const ledger = join(dir, 'usage.json');
+    if (history) await writeFile(ledger, JSON.stringify(history), { flag: 'wx', mode: 0o600 });
+    const report = (...args) => execFileSync(join(bin, 'turngate'), ['usage', ...args], {
+      env: { HOME: dir, USAGE_FILE: ledger }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
+    });
     const devices = join(dir, 'devices');
     const manage = (...args) => execFileSync(join(bin, 'turngate-host'), args, {
       env: { GATEWAY_KEY_DIR: devices, USAGE_FILE: ledger }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
@@ -125,7 +134,7 @@ export async function cluster({ production = false, via = address => address, mo
       : { relayAddress: dataEndpoint, gatewayServerName: 'gateway.test', gatewayCA: gateway.ca };
     transport = await openTransport(options, key);
     return {
-      dir, key, ledger, options, manage, relayCA: outer.ca, baseURL: transport.baseURL,
+      dir, key, ledger, options, manage, report, relayCA: outer.ca, baseURL: transport.baseURL,
       get local() { return host.state.host; },
       get upstream() { return host.state.up; },
       metrics: () => relay.metrics(),
@@ -144,7 +153,9 @@ export async function cluster({ production = false, via = address => address, mo
       },
       async restartHost(keys) {
         await host.stop();
+        const { firstHTTP, measuredFallback } = host.state;
         await startHost(keys);
+        return { firstHTTP, measuredFallback };
       },
       close,
     };

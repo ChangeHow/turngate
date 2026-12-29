@@ -79,13 +79,13 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
   }
 }
 
-function icon(name: keyof typeof __ICONS__, title: string, click: () => void) {
+function icon(name: keyof typeof __ICONS__, title: string, click?: () => void) {
   const button = node('button', null, 'icon');
   button.type = 'button';
   button.title = title;
   button.setAttribute('aria-label', title);
   button.innerHTML = __ICONS__[name];
-  button.onclick = click;
+  if (click) button.onclick = click;
   return button;
 }
 

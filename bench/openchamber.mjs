@@ -265,7 +265,11 @@ async function verifySpeeds() {
   assert.equal(after.Calls - before.Calls, 3);
   assert.equal(after.Measured - before.Measured, 3);
   assert.equal(after.Failures, before.Failures);
-  console.log('Standard, Fast and Ultrafast sessions used the same base model, distinct native tiers and high reasoning');
+  const rows = c.report('--provider', 'codex', '--model', model.id).replace(/\s+/g, ' ');
+  for (const tier of ['standard', 'fast', 'ultrafast']) {
+    assert.ok(rows.includes(`All time gpt codex Pro 500 (promax) ${model.id} ${tier} 1 0 0 1 100 2 10 102`), `Missing measured ${tier} usage`);
+  }
+  console.log('Standard, Fast and Ultrafast sessions used the same base model; Host measured 102 tokens per tier');
 }
 
 async function resumeWithTool({ path, first, vendor, variant }) {
@@ -460,6 +464,8 @@ async function verify() {
   ]);
   assert.equal(today.Calls, 3);
   assert.equal(today.Measured, 3);
+  // v0.2.4 introduced the shared daily activity and totals snapshot.
+  if (!split && tag !== 'v0.2.2' && tag !== 'v0.2.3') assert.deepEqual(activity.summary.today, today);
   assert.equal(quotas.find(q => q.label === 'GLM').status, 'unavailable');
   assert.equal(quotas.find(q => q.label === 'DeepSeek').windows.quota_CNY.valueLabel, '10.00 CNY');
   assert.deepEqual(activity.days.at(-1), { date: ledger.today, known: true, value: 3, tokens: 102 + 2 * (12345 + 279) });

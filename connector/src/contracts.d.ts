@@ -61,7 +61,7 @@ export interface Today {
 }
 
 export interface Activity {
-  days: { date: string; value: number; known: boolean; tokens: number | null }[] | null;
+  days: { date: string; value: number; known: boolean; tokens: number | null; measured?: number }[] | null;
 }
 
 export interface PageResponses {
@@ -71,7 +71,7 @@ export interface PageResponses {
   '/edit': ModelStatus;
   '/quotas': { quotas: Quota[] };
   '/today': Today;
-  '/activity': Activity;
+  '/activity': Activity & { summary: Today };
 }
 
 export type PagePath = keyof PageResponses;

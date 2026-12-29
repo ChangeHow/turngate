@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { CalendarHeatmap, type CalendarCell, type CalendarDay, type CalendarHeatmapProps } from '@thilakbhat/heatmap-ui';
 import '@thilakbhat/heatmap-ui/styles.css';
 import { prependBrand } from './brand.js';
+import { refreshGroup } from './refresh.js';
 import type { Activity, Quota, Today, PageRequest, PageResponses } from '../src/contracts.js';
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -20,9 +21,9 @@ const colors = [1, 2, 3, 4].map(level => `var(--activity-${level})`);
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
 function describe(day: CalendarCell) {
   if (!day.known) return `${day.date} · 暂无数据`;
-  const tokens = typeof day.meta === 'number' ? compact.format(day.meta) : '—';
+  const tokens = typeof day.meta === 'string' ? day.meta : '— Token';
   const calls = day.value < 1000 ? day.value : `${+(day.value / 1000).toFixed(2)}k`;
-  return `${day.date}\n${tokens} Token · ${calls} 次调用`;
+  return `${day.date} · ${calls} 次调用\n${tokens}`;
 }
 let values: CalendarDay[] = [];
 let theme: string;
@@ -56,7 +57,11 @@ function calendar({ days }: Activity) {
     $('activity-total').textContent = values.length ? '刷新失败，保留上次数据' : `近 ${weeks} 周 · —`;
     return;
   }
-  values = days.map(({ date, value, known, tokens }) => ({ date, value, known, meta: tokens }));
+  values = days.map(({ date, value, known, tokens, measured }) => ({
+    date, value, known,
+    meta: tokens === null ? 'Token 未计量' : `${compact.format(tokens)} Token` +
+      (measured === undefined ? '' : `\n已计量 ${measured}/${value} 次`),
+  }));
   const total = days.reduce((sum, day) => sum + (day.known ? day.value : 0), 0);
   const partial = days.some(day => !day.known);
   $('activity-total').textContent = days.some(day => day.known)
@@ -142,37 +147,40 @@ function statistics({ today, unsaved }: Today) {
     const measured = Measured > 0 || !Calls;
     stats.append(
       metric('今日调用', `${Calls} 次 · ${Failures} 失败${Interrupted ? `（${Interrupted} 中断）` : ''}`),
-      metric('今日 Token', measured ? `↑ ${compact.format(Input)} · ↓ ${compact.format(Output)}` : null),
-      metric('缓存读取', measured ? compact.format(Cached) : null),
+      metric(measured ? `今日 Token · ${compact.format(Input + Output)}` : '今日 Token',
+        measured ? `↑ ${compact.format(Input)} · ↓ ${compact.format(Output)}` : null),
+      metric(`缓存命中率 · ${measured && Input && Cached ? `${(100 * Cached / Input).toFixed(2)}%` : '—'}`,
+        measured ? `${compact.format(Cached)} Token` : null),
       metric('已计量调用', `${Measured} / ${Calls} 次`),
     );
   } else stats.textContent = '今日用量不可用';
   $('today').replaceChildren(stats);
 }
 
-export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', title: string, click: () => void) => HTMLButtonElement) {
-  function section<P extends '/activity' | '/quotas' | '/today'>(
-    title: string, path: P, render: (value: PageResponses[P]) => void, unavailable: () => void,
-  ) {
-    const button = icon('RefreshCw', `刷新${$(title).textContent}`, refresh);
+export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', title: string) => HTMLButtonElement) {
+  function control(title: string) {
+    const button = icon('RefreshCw', `刷新${$(title).textContent}`);
     $(title).after(button);
-    async function refresh() {
-      if (button.disabled) return;
-      button.disabled = true;
-      try {
-        render(await request(path));
-      } catch {
-        unavailable();
-      } finally {
-        button.disabled = false;
-      }
-    }
-    return refresh;
+    return button;
   }
-  const refreshCalendar = section('activity-title', '/activity', calendar, () => calendar({ days: null }));
-  const refreshLimits = section('quota-title', '/quotas', limits, () => limits({ quotas: [] }));
-  const refreshToday = section('today-title', '/today', statistics, () => statistics({ today: null, unsaved: false }));
-  void refreshCalendar();
-  void refreshToday();
-  void refreshLimits();
+  const usage = refreshGroup([control('activity-title'), control('today-title')], 30_000, async () => {
+    const result = await request('/activity').catch(() => null);
+    calendar(result ?? { days: null });
+    statistics(result?.summary ?? { today: null, unsaved: false });
+  });
+  const quota = refreshGroup([control('quota-title')], 300_000, async () => {
+    limits(await request('/quotas').catch(() => ({ quotas: [] })));
+  });
+  // A collapsed iframe may still have a visible document.
+  let onscreen = false;
+  function sync() {
+    const active = onscreen && !document.hidden;
+    usage(active);
+    quota(active);
+  }
+  new IntersectionObserver(entries => {
+    onscreen = entries.at(-1)!.isIntersecting;
+    sync();
+  }).observe(document.documentElement);
+  document.addEventListener('visibilitychange', sync);
 }

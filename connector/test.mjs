@@ -15,6 +15,7 @@ import { activity, readNativeUsage, readUsage, usageReader } from './dist/usage.
 import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
 import { Diagnostics } from './dist/diagnostics.js';
+import { refreshGroup } from './page/refresh.ts';
 
 const key = 'synthetic-device-key-01234567890123456789';
 const routes = [
@@ -327,6 +328,7 @@ test('unsaved counts and interruptions stay in the panel; native Usage reads onl
 test('53-week activity uses Host dates and distinguishes unknown, idle and partially measured days', () => {
   const row = { Calls: 2, Failures: 0, Measured: 2, Input: 100, Output: 20, Cached: 30, Bytes: 456 };
   const { days } = activity({ today: '2024-03-02', days: {
+    '2024-02-27': { gpt: { ...row, Measured: 0, Input: 0, Output: 0, Cached: 0 } },
     '2024-02-28': { glm: row, deepseek: row },
     '2024-03-01': { glm: { ...row, Measured: 1 } },
     '2024-03-02': { glm: { Calls: 7 } },
@@ -334,10 +336,11 @@ test('53-week activity uses Host dates and distinguishes unknown, idle and parti
   } });
   assert.equal(days.length, 53 * 7);
   assert.deepEqual(days[0], { date: '2023-02-26', known: false, value: 0, tokens: null });
-  assert.deepEqual(days.slice(-4), [
+  assert.deepEqual(days.slice(-5), [
+    { date: '2024-02-27', known: true, value: 2, tokens: null },
     { date: '2024-02-28', known: true, value: 4, tokens: 240 },
     { date: '2024-02-29', known: true, value: 0, tokens: 0 },
-    { date: '2024-03-01', known: true, value: 2, tokens: null },
+    { date: '2024-03-01', known: true, value: 2, tokens: 120, measured: 1 },
     { date: '2024-03-02', known: false, value: 0, tokens: null },
   ]);
   const empty = activity({ today: '2024-03-03', days: {} });
@@ -357,7 +360,8 @@ test('page and Usage share only pending reads, filter inactive plans and retain 
   assert.deepEqual(overview.quotas.map(q => [q.label, q.status]), [['GLM', 'unavailable'], ['DeepSeek', 'ok']]);
   assert.deepEqual(Object.keys(card.usage.windows), ['DeepSeek']);
   assert.deepEqual(today.today, { Calls: 5, Failures: 2, Interrupted: 1, Measured: 4, Input: 140, Output: 25, Cached: 40 });
-  assert.deepEqual(calendar.days.at(-1), { date: daily.today, known: true, value: 5, tokens: null });
+  assert.deepEqual(calendar.days.at(-1), { date: daily.today, known: true, value: 5, tokens: 165, measured: 4 });
+  assert.deepEqual(calendar.summary, today);
   delete daily.days[daily.today].gpt;
   assert.equal((await reader.activity()).days.at(-1).tokens, 45);
   assert.deepEqual(observed.slice(2).map(request => request.url), [`${baseURL}/usage`]);
@@ -379,6 +383,45 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   assert.equal(denied.error, 'Gateway key rejected');
   assert.equal(denied.usage, null);
   assert.ok(!JSON.stringify(denied).includes('upstream details'));
+});
+
+test('panel refreshes on open, manual clicks and timers without polling hidden panels or overlapping requests', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calendar = {}, today = {}, quota = {};
+  const pending = Promise.withResolvers();
+  let reads = 0, quotas = 0;
+  const usageVisible = refreshGroup([calendar, today], 30_000, async () => { reads++; });
+  const quotaVisible = refreshGroup([quota], 300_000, () => { quotas++; return pending.promise; });
+  function show(active) { usageVisible(active); quotaVisible(active); }
+  show(true);
+  show(true);
+  await Promise.resolve();
+  assert.deepEqual([reads, quotas], [1, 1]);
+  t.mock.timers.tick(20_000);
+  const manual = today.onclick();
+  assert.ok(calendar.disabled && today.disabled);
+  await calendar.onclick();
+  await manual;
+  t.mock.timers.tick(10_000);
+  assert.equal(reads, 2);
+  t.mock.timers.tick(20_000);
+  await Promise.resolve();
+  assert.equal(reads, 3);
+  await calendar.onclick();
+  assert.equal(reads, 4);
+  t.mock.timers.tick(300_000);
+  assert.equal(quotas, 1);
+  show(false);
+  pending.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(600_000);
+  assert.deepEqual([reads, quotas], [5, 1]);
+  show(true);
+  await Promise.resolve();
+  assert.deepEqual([reads, quotas], [6, 2]);
+  t.mock.timers.tick(300_000);
+  assert.equal(quotas, 3);
+  show(false);
 });
 
 test('today and activity complete independently of a blocked quota refresh', async () => {
