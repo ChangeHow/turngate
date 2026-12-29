@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { Eye, EyeOff, Pencil, RefreshCw } from 'lucide-react';
+import { ChevronDown, Download, Eye, EyeOff, Pencil, RefreshCw } from 'lucide-react';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import brands from './brands/icons.json' with { type: 'json' };
@@ -35,13 +35,13 @@ if (release) {
 }
 
 const svg = Icon => renderToStaticMarkup(createElement(Icon, { 'aria-hidden': true }));
-const icons = Object.fromEntries(Object.entries({ Eye, EyeOff, Pencil, RefreshCw }).map(([name, icon]) => [name, svg(icon)]));
+const icons = Object.fromEntries(Object.entries({ ChevronDown, Download, Eye, EyeOff, Pencil, RefreshCw }).map(([name, icon]) => [name, svg(icon)]));
 await copyFile(join(root, 'turngate.svg'), join(dist, 'turngate.svg'));
 for (const file of ['index.html', 'style.css']) await copyFile(join(root, 'page', file), join(dist, 'page', file));
 await build({
   absWorkingDir: root, entryPoints: ['page/main.ts'], outfile: join(dist, 'page/app.js'),
   bundle: true, minify: true, format: 'esm',
-  define: { __ICONS__: JSON.stringify(icons), __BRAND_ICONS__: JSON.stringify(brands), __VERSION__: JSON.stringify(source.version) },
+  define: { __ICONS__: JSON.stringify(icons), __BRAND_ICONS__: JSON.stringify(brands) },
 });
 
 const go = args => execFileSync('go', ['-C', 'compress', ...args], { cwd: root, encoding: 'utf8' }).trim();

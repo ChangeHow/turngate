@@ -6,17 +6,20 @@ import { mkdir } from 'node:fs/promises';
 import { listen } from '../bridge.js';
 import { Diagnostics } from '../diagnostics.js';
 import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
-import { catalog, forClient } from '../compat/catalog.js';
+import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { usageReader } from '../usage.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
-import { registerProviders } from './models.js';
+import { registerProvider } from './models.js';
 import { edit, load, type Preferences } from './preferences.js';
 import type { Close, DisplayModel, ModelStatus, PluginContext, Registration, UnknownObject } from '../contracts.js';
 
 export async function setup(ctx: PluginContext, connectTransport: typeof openTransport = openTransport): Promise<Close> {
   const options = ctx.options ?? {};
-  const diagnostics = new Diagnostics();
+  const root = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  const dir = root && isAbsolute(root) ? join(root, 'guest-data', 'turngate-connector') : undefined;
+  if (dir) await mkdir(dir, { recursive: true, mode: 0o700 });
+  const diagnostics = new Diagnostics(dir);
   let key = gatewayKey(options.apiKey);
   let warning = key ? '' : '请在 Plugin options 中填写 Gateway domain 和 API Key。';
   // A native key connection is persisted by OpenCode; provider settings are
@@ -37,6 +40,8 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     // Always close both resources, even if one cleanup reports an error.
     await Promise.allSettled([closeIPC?.(), transport?.close()]);
     await Promise.allSettled(registrations.reverse().map(registration => registration.dispose()));
+    diagnostics.add('shutdown', 'ok');
+    diagnostics.close();
   })();
   const track = (registration: Registration | void): void => {
     if (registration) registrations.push(registration);
@@ -71,27 +76,22 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     let rows: DisplayModel[] = [];
     let prefs: Preferences = new Map();
     let connected = false;
+    let reloadPending = false;
     const token = key ? deviceToken(key) : null;
-    const root = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
-    const dir = root && isAbsolute(root) ? join(root, 'guest-data', 'turngate-connector') : undefined;
-    if (dir) {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      prefs = await load(dir);
-    }
+    if (dir) prefs = await load(dir);
     track(await ctx.integration.transform(editor => {
-      for (const { vendor } of current) {
-        const id = providerID(vendor);
-        editor.method.update({ integrationID: id, method: { type: 'env', names: [variable] } });
-        editor.update(id, item => { item.name = providerName(vendor); });
-      }
+      if (!current.length) return;
+      editor.method.update({ integrationID: providerID, method: { type: 'env', names: [variable] } });
+      editor.update(providerID, item => { item.name = providerName; });
     }));
     track(await ctx.provider.transform(editor => {
-      const providers = forClient(current, openCode(targetURL, editor, variants));
-      rows = registerProviders(editor, providers, prefs, variable);
+      rows = registerProvider(editor, openCode(current, targetURL, editor, variants), prefs, variable, current);
+      diagnostics.inventory(rows);
     }));
-    for (const vendor of vendors) {
-      track(await ctx.session.hook('retry', event => { event.decision = { retry: false }; }, { providerID: providerID(vendor) }));
-    }
+    track(await ctx.session.hook('retry', event => {
+      diagnostics.add('retry', 'disabled');
+      event.decision = { retry: false };
+    }, { providerID }));
     async function discover() {
       if (!key) return current;
       const response = await getJSON('/models', key, signal, fetch, targetURL);
@@ -103,7 +103,11 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       try {
         const next = catalog(response.data?.data, token ?? undefined);
         connected = true;
-        warning = '';
+        const stale = response.data?.stale;
+        const failed = vendors.filter(v => Array.isArray(stale) && stale.includes(v));
+        for (const vendor of failed) diagnostics.add(vendor, 'fallback');
+        diagnostics.add('catalog', 'ok');
+        warning = failed.length ? `${failed.map(v => v === 'deepseek' ? 'DeepSeek' : v.toUpperCase()).join('、')} 目录更新失败，沿用已有模型。` : '';
         return next;
       } catch {
         if (response.status === undefined || response.status === 0) diagnostics.add('catalog', response.data ? 'invalid' : 'unavailable');
@@ -125,21 +129,44 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       } else if (dir && action !== '/status' && action !== 'variants') saved = await load(dir);
       // Reloading emits model.updated too. Only changes to projected native
       // controls should cause a second pass, never our own published models.
-      if (!signal.aborted && (!isDeepStrictEqual(current, next) || !isDeepStrictEqual(prefs, saved)
+      if (!signal.aborted && ((reloadPending && action !== 'variants')
+        || !isDeepStrictEqual(current, next) || !isDeepStrictEqual(prefs, saved)
         || !isDeepStrictEqual(variants, configured))) {
         current = next;
         variants = configured;
         prefs = saved;
-        await ctx.provider.reload();
+        const start = performance.now();
+        try {
+          await ctx.provider.reload();
+          reloadPending = false;
+          diagnostics.add('reload', 'ok', 0, performance.now() - start);
+        } catch (error) {
+          // The transform has new inputs, but OpenCode can still serve the
+          // old registry until a subsequent refresh invalidates its cache.
+          reloadPending = true;
+          diagnostics.add('reload', 'unavailable', 0, performance.now() - start);
+          throw error;
+        }
       }
+      if (!current.length) diagnostics.inventory([]);
+      else if (action === 'timer' && rows.length) diagnostics.inventory(rows);
       // Resolve the lazy provider transform so the page also sees hidden rows.
       if (connected && action.startsWith('/')) await ctx.model.list();
       return { connected, warning, models: connected ? rows : [] };
     }
     let queue = Promise.resolve();
     function run(action: Action, input?: UnknownObject) {
+      const start = performance.now();
       const task = queue.then(() => update(action, input));
-      queue = task.then(() => {}, () => {
+      queue = task.then(result => {
+        if (action === '/edit') {
+          const operation = typeof input?.hidden !== 'boolean' ? 'preferences'
+            : input.id === '*' ? input.hidden ? 'hide_all' : 'show_all' : input.hidden ? 'hide' : 'show';
+          diagnostics.add(operation, result.error ? 'invalid' : 'ok', 0, performance.now() - start, undefined, input?.id);
+        } else if (action === 'timer' || action === 'sync' || action === 'variants') {
+          diagnostics.add(action, connected ? warning ? 'fallback' : 'ok' : 'unavailable', 0, performance.now() - start);
+        }
+      }, () => {
         if (!signal.aborted) diagnostics.add(action === '/edit' ? 'preferences' : 'catalog', 'unavailable');
       });
       return task;
@@ -156,9 +183,9 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     if (dir) {
       closeIPC = await listen(dir, async (input, path) => {
         const body = object(input);
-        if (path === '/diagnostics') return diagnostics.snapshot();
         if (path === '/activity') return usage.activity();
-        if (path === '/overview') return usage.overview();
+        if (path === '/quotas') return usage.quotas();
+        if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {
           return { ok: false, error: { message: 'Invalid quota request' } };
@@ -179,6 +206,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     timer.unref();
     return cleanup;
   } catch {
+    diagnostics.add('setup', 'unavailable');
     await cleanup();
     throw Error('Turngate initialization failed. Check Gateway domain and API Key.');
   }

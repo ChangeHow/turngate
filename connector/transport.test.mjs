@@ -39,7 +39,7 @@ test('remote pairing rejects a missing or damaged CA; a local key needs no CA', 
   await local.close();
 });
 
-async function fixture(t, handler, gzip = true, adapterKey, codec) {
+async function fixture(t, handler, gzip = true, adapterKey, codec, diagnostics) {
   const dir = await mkdtemp(join(tmpdir(), 'connector-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cert = join(dir, 'cert.pem');
@@ -52,7 +52,7 @@ async function fixture(t, handler, gzip = true, adapterKey, codec) {
   await once(srv, 'listening');
   const transport = await openTransport({
     ...options, gatewayCA: cert, relayAddress: `127.0.0.1:${srv.address().port}`, gzip,
-  }, key, adapterKey, codec);
+  }, key, adapterKey, codec, diagnostics);
   t.after(async () => {
     await transport.close();
     srv.closeAllConnections();
@@ -130,6 +130,40 @@ test('TLS 1.3, per-call gzip, header filtering, response bytes and shutdown', as
   assert.deepEqual(payloads[2][1], zipped);
   await close();
   await assert.rejects(fetch(baseURL + '/models', { headers }));
+});
+
+test('distinguish an adapter that stops at the final SSE event from a fully drained HTTP response', { timeout: 5000 }, async t => {
+  const event = 'event: response.completed\ndata: {"type":"response.completed"}\n\n';
+  const end = Promise.withResolvers(), early = Promise.withResolvers();
+  const diagnostics = {
+    add(scope, outcome, status, elapsed, headers, model, tier) {
+      if (scope !== 'responses') return;
+      assert.ok(elapsed >= headers && headers >= 0);
+      (tier ? early : end).resolve([outcome, status, model, tier]);
+    },
+  };
+  let count = 0;
+  const { baseURL } = await fixture(t, (req, res) => {
+    req.resume();
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Turngate-Model', 'gpt-6.2-astra');
+    if (++count === 1) return res.end(event);
+    res.setHeader('Turngate-Service-Tier', 'priority');
+    res.write(event); // Leave HTTP open until the reader closes the stream.
+  }, false, undefined, undefined, diagnostics);
+  const call = () => fetch(baseURL + '/responses', { method: 'POST', headers, body: '{}' });
+  assert.equal(await (await call()).text(), event);
+  assert.deepEqual(await end.promise, ['ok', 200, 'gpt-6.2-astra', undefined]);
+  const stream = (await call()).body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  while (!text.endsWith('\n\n')) {
+    const { value, done } = await stream.read();
+    assert.equal(done, false);
+    text += value;
+  }
+  assert.equal(text, event);
+  await stream.cancel();
+  assert.deepEqual(await early.promise, ['client_closed', 200, 'gpt-6.2-astra', 'priority']);
 });
 
 test('only successful discovery negotiates zstd, without recompressing frames or retrying a rejected POST', async t => {

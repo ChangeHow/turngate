@@ -17,7 +17,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ChangeHow/turngate/host/internal/accounts"
 	"github.com/ChangeHow/turngate/host/internal/server"
+	"github.com/zalando/go-keyring"
 )
 
 // Compiled only into the cross-process test executable. Production binaries
@@ -91,6 +93,7 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 func fixtureVariant(data []byte) string {
 	var body struct {
 		Model     string
+		Tier      string `json:"service_tier"`
 		Store     *bool
 		Include   []string
 		Reasoning *struct{ Effort, Summary string }
@@ -104,10 +107,16 @@ func fixtureVariant(data []byte) string {
 		return ""
 	}
 	key := body.Model + "/"
-	if body.Model == "gpt-5.4" {
+	if body.Model == "gpt-5.4" || body.Model == "gpt-5.6-luna" || body.Model == "gpt-6.2-astra" {
 		if body.Store == nil || *body.Store || body.Thinking != nil || body.Effort != nil ||
 			body.Reasoning == nil || body.Reasoning.Summary != "auto" || !slices.Contains(body.Include, "reasoning.encrypted_content") {
 			return ""
+		}
+		if body.Tier != "" {
+			if body.Tier != "priority" && body.Tier != "ultrafast" {
+				return ""
+			}
+			key += body.Tier + "/"
 		}
 		return key + body.Reasoning.Effort
 	}
@@ -148,8 +157,34 @@ func TestFixtureHost(t *testing.T) {
 	var rejectNext atomic.Bool
 	var readNext, expectResult atomic.Bool
 	release := make(chan struct{}, 1)
+	managed := os.Getenv("TURNGATE_MANAGED")
+	profile := accounts.Profile{
+		GLM: "fixture-glm-only", DeepSeek: "fixture-deepseek-only",
+		Codex: "fixture-codex-only", GPTModels: "gpt-5.6-luna",
+	}
+	if managed != "" {
+		keyring.MockInit()
+		defer keyring.MockRestore()
+		initial := profile
+		if managed == "reload" {
+			initial = accounts.Profile{DeepSeek: profile.DeepSeek}
+		}
+		if err := accounts.Write("fixture", accounts.Active, initial); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stream := strings.Repeat(chunk, 63) + final
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if managed == "reload" && r.Method == "POST" && r.URL.Path == "/stage-providers" {
+			next := profile
+			next.Revision = strings.Repeat("b", 32)
+			if accounts.Write("fixture", accounts.Active, next) != nil {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
 		if r.Method == "POST" && r.URL.Path == "/reject-next" {
 			rejectNext.Store(true)
 			w.WriteHeader(204)
@@ -184,6 +219,21 @@ func TestFixtureHost(t *testing.T) {
 				thinkingMu.Unlock()
 			case "/backend-api/wham/usage":
 				io.WriteString(w, `{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}}}`)
+			case "/backend-api/codex/models":
+				// The upstream lists base routes. Speed choices only exist in OpenCode.
+				io.WriteString(w, `{"models":[
+					{"slug":"gpt-6.3-astra","visibility":"list","context_window":272000},
+					{"slug":"gpt-6.2-astra","visibility":"list","context_window":272000},
+					{"slug":"gpt-6.2-sol","visibility":"list","context_window":500000},
+					{"slug":"gpt-6.1-terra","visibility":"list","context_window":500000},
+					{"slug":"gpt-6.1-sol","visibility":"list","context_window":500000},
+					{"slug":"gpt-6-sol","visibility":"list","context_window":272000},
+					{"slug":"gpt-6-luna","visibility":"list","context_window":272000},
+					{"slug":"gpt-6-astra","visibility":"list","context_window":272000},
+					{"slug":"gpt-5.6-luna","visibility":"list","context_window":272000},
+					{"slug":"gpt-internal","visibility":"hide"}]}`)
+			case "/models":
+				io.WriteString(w, `{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}`)
 			case "/api/monitor/usage/quota/limit":
 				http.Error(w, "fixture-only quota failure", 503)
 			case "/user/balance":
@@ -194,7 +244,18 @@ func TestFixtureHost(t *testing.T) {
 			return
 		}
 		requests.Add(1)
-		if r.URL.Path != "/direct" && r.Header.Get("Authorization") != "Bearer fixture-vendor-only" {
+		credential := "fixture-vendor-only"
+		if managed != "" {
+			switch r.URL.Path {
+			case "/backend-api/codex/responses":
+				credential = profile.Codex
+			case "/api/coding/paas/v4/chat/completions":
+				credential = profile.GLM
+			default:
+				credential = profile.DeepSeek
+			}
+		}
+		if r.URL.Path != "/direct" && r.Header.Get("Authorization") != "Bearer "+credential {
 			http.Error(w, "unexpected authentication", 401)
 			return
 		}
@@ -302,11 +363,16 @@ func TestFixtureHost(t *testing.T) {
 		"GATEWAY_KEYS":    os.Getenv("GATEWAY_KEYS"), "GATEWAY_KEY_DIR": os.Getenv("GATEWAY_KEY_DIR"),
 		"USAGE_FILE": os.Getenv("USAGE_FILE"), "RELAY_KEY": os.Getenv("RELAY_KEY"),
 	}
-	g, err := New(func(key string) string { return settings[key] })
+	env := func(key string) string { return settings[key] }
+	if managed != "" {
+		settings["GATEWAY_KEYCHAIN_SERVICE"] = "fixture"
+	}
+	g, err := New(env)
 	if err != nil {
 		t.Fatal(err)
 	}
 	g.client.Transport = localVendor{up.Listener.Addr().String()}
+	defer g.WatchAccounts()()
 	// Count encodings at the TLS endpoint, before the gateway decodes the body.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.Header.Get("Content-Encoding") == "zstd" {

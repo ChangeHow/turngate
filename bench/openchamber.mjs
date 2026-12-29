@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,15 +16,33 @@ if (!process.env.OPENCHAMBER_WEB_ROOT) throw Error('Set OPENCHAMBER_WEB_ROOT to 
 const web = resolve(process.env.OPENCHAMBER_WEB_ROOT);
 const tag = process.env.TURNGATE_CONNECTOR_TAG;
 if (tag && !/^v\d+\.\d+\.\d+$/.test(tag)) throw Error('Expected a published vMAJOR.MINOR.PATCH tag');
+// Published releases through v0.2.1 have separate providers and a combined
+// overview. Keep the Git install check usable against those immutable tags.
+const split = /^v0\.(?:1\.\d+|2\.[01])$/.test(tag);
+const providerFor = vendor => split ? `turngate-${vendor}` : 'turngate';
 // Use real catalog IDs with an isolated synthetic vendor and no vendor login.
-const ids = { gpt: 'gpt-5.4', glm: 'glm-5.4', deepseek: 'deepseek-flash' };
+const ids = { gpt: split ? 'gpt-5.4' : 'gpt-5.6-luna', glm: 'glm-5.4', deepseek: 'deepseek-flash' };
+// Independently check the picker against the 22-entry OpenCode subscription
+// catalog. The synthetic Codex endpoint knows only the nine base models.
+const codex = [
+  ['gpt-6.3-astra', 272000], ['gpt-6.2-astra', 272000, true], ['gpt-6.2-sol', 500000, true],
+  ['gpt-6.1-terra', 500000], ['gpt-6.1-sol', 500000, true], ['gpt-6-sol', 272000],
+  ['gpt-6-luna', 272000], ['gpt-6-astra', 272000, true], ['gpt-5.6-luna', 272000],
+].flatMap(([base, input, ultra]) => [
+  { id: base, base, input },
+  { id: base + '-fast', base, input, tier: 'priority' },
+  ...ultra ? [{ id: base + '-ultrafast', base, input, tier: 'ultrafast' }] : [],
+]);
+const inventory = (split ? Object.values(ids) : [
+  ...codex.map(m => m.id), ids.glm, 'glm-5.3', 'glm-5.3-flash', ids.deepseek, 'deepseek-v4-pro',
+]).sort();
 const expectedCatalog = {
-  [ids.gpt]: { family: 'gpt', variants: ['none', 'low', 'medium', 'high', 'xhigh'] },
+  [ids.gpt]: { family: split ? 'gpt' : 'gpt-luna', variants: ['none', 'low', 'medium', 'high', 'xhigh', ...split ? [] : ['max']] },
   [ids.glm]: { family: 'glm', variants: ['low', 'high', 'max'], defaultVariant: 'max' },
   [ids.deepseek]: { family: 'deepseek-flash', variants: ['none', 'low', 'high', 'max'], defaultVariant: 'high' },
 };
 const paired = tag !== 'v0.1.0';
-const c = await cluster({ models: ids, paired });
+const c = await cluster({ models: ids, paired, managed: split ? false : 'reload' });
 const invalidKey = paired ? `sk-turngate-${randomBytes(32).toString('hex')}.${c.key.split('.')[1]}` : randomBytes(32).toString('hex');
 const secrets = [c.key, invalidKey].map(value => value.split('.')[0]);
 const base = join(c.dir, 'oc');
@@ -140,7 +158,7 @@ async function api(path, method = 'GET', body) {
 }
 
 async function models() {
-  return (await api('model')).data.filter(m => m.providerID.startsWith('turngate-'));
+  return (await api('model')).data.filter(m => split ? m.providerID.startsWith('turngate-') : m.providerID === 'turngate');
 }
 
 async function thinkingStats() {
@@ -169,12 +187,12 @@ async function verifyConfiguredVariants() {
   await writeFile(file, JSON.stringify({ providers }), { mode: 0o600 });
   const catalog = await waitFor('native variant configuration', async () => {
     const { data } = await api('model');
-    return aliases.every(({ vendor, source, id }) => [source, `turngate-${vendor}`].every(providerID =>
+    return aliases.every(({ vendor, source, id }) => [source, providerFor(vendor)].every(providerID =>
       data.some(model => model.id === ids[vendor] && model.providerID === providerID && model.variants.some(v => v.id === id)))) && data;
   });
   const before = await thinkingStats();
   for (const { vendor, id: variant, effort } of aliases) {
-    const id = ids[vendor], providerID = `turngate-${vendor}`;
+    const id = ids[vendor], providerID = providerFor(vendor);
     const model = catalog.find(item => item.id === id && item.providerID === providerID);
     assert.deepEqual(model.variants.map(v => v.id), [...expectedCatalog[id].variants, variant]);
     assert.equal(model.experimental?.defaultVariant, expectedCatalog[id].defaultVariant);
@@ -186,14 +204,14 @@ async function verifyConfiguredVariants() {
   }
   await writeFile(file, '{}');
   const restored = await waitFor('restored variant defaults', async () => {
-    const items = await models();
+    const items = (await models()).filter(m => expectedCatalog[m.id]);
     return items.length === aliases.length && items.every(m => m.variants.length === expectedCatalog[m.id].variants.length) && items;
   });
   for (const model of restored) assert.deepEqual(model.variants.map(v => v.id), expectedCatalog[model.id].variants);
 }
 
 async function adapterURL() {
-  const provider = (await api('provider')).data.find(p => p.id === 'turngate-gpt');
+  const provider = (await api('provider')).data.find(p => p.id === providerFor('gpt'));
   const url = provider.settings.baseURL;
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
   const probe = await fetch(url + '/models', { redirect: 'error', signal: AbortSignal.timeout(2000) });
@@ -226,13 +244,28 @@ async function sessionTurn(model, rejected = false) {
   assert.equal(step.model.id, model.id);
   assert.equal(!!step.error, rejected, `Unexpected session outcome for ${model.id}/${model.variant}`);
   if (rejected) return;
-  const gpt = model.providerID === 'turngate-gpt';
+  const gpt = model.id.startsWith('gpt-');
   const text = step.content.filter(p => p.type === 'text').map(p => p.text).join('');
   assert.ok(text === 'ok'.repeat(gpt ? 1 : 64), 'Incomplete session reply');
   assert.equal(step.tokens.input + step.tokens.cache.read, gpt ? 100 : 12345);
   assert.equal(step.tokens.output, gpt ? 2 : 279);
   if (gpt) assert.equal(step.tokens.cache.read, 10);
-  return { path, first: step.id, vendor: model.providerID.slice('turngate-'.length), variant: `${model.id}/${model.variant}` };
+  const vendor = gpt ? 'gpt' : Object.keys(ids).find(name => ids[name] === model.id);
+  return { path, first: step.id, vendor, variant: `${model.id}/${model.variant}` };
+}
+
+async function verifySpeeds() {
+  const model = { providerID: 'turngate', id: 'gpt-6.2-astra', variant: 'high' };
+  const before = total((await json(c.baseURL, '/usage', c.key)).days, 'gpt');
+  for (const [suffix, key] of [['', 'high'], ['-fast', 'priority/high'], ['-ultrafast', 'ultrafast/high']]) {
+    await sessionTurn({ ...model, id: model.id + suffix });
+    assert.equal((await thinkingStats())[`${model.id}/${key}`], 1, `Unexpected native request for ${model.id + suffix}`);
+  }
+  const after = total((await json(c.baseURL, '/usage', c.key)).days, 'gpt');
+  assert.equal(after.Calls - before.Calls, 3);
+  assert.equal(after.Measured - before.Measured, 3);
+  assert.equal(after.Failures, before.Failures);
+  console.log('Standard, Fast and Ultrafast sessions used the same base model, distinct native tiers and high reasoning');
 }
 
 async function resumeWithTool({ path, first, vendor, variant }) {
@@ -245,7 +278,7 @@ async function resumeWithTool({ path, first, vendor, variant }) {
   const { data } = await api(`${path}/message?type=assistant`);
   const steps = data.filter(s => s.id !== first);
   assert.ok(data.length === 3 && steps.length === 2, `Expected a tool and a final step for ${vendor}`);
-  assert.ok(steps.every(s => s.model.providerID === `turngate-${vendor}` && !s.retry && !s.error && !s.credentialID));
+  assert.ok(steps.every(s => s.model.providerID === providerFor(vendor) && s.model.id === ids[vendor] && !s.retry && !s.error && !s.credentialID));
   const parts = steps.flatMap(step => step.content);
   const tools = parts.filter(p => p.type === 'tool');
   assert.equal(tools.length, 1);
@@ -297,22 +330,50 @@ async function verify() {
   await api(path, 'PUT', { options });
   await checkState('vault configuration');
   await api(root + '/capabilities', 'PUT', { granted });
-  const found = await waitFor('model registration', async () => {
+  if (!split) {
+    const initial = await waitFor('initial DeepSeek models', async () => {
+      const items = await models();
+      return items.length && items;
+    });
+    assert.deepEqual(initial.map(m => m.id).sort(), [ids.deepseek, 'deepseek-v4-pro']);
+    const url = await adapterURL();
+    const localKey = c.manage('keys', 'issue-local', 'Receipt');
+    secrets.push(localKey);
+    assert.equal((await fetch(c.upstream + '/stage-providers', { method: 'POST' })).status, 204);
+    c.reloadAccounts();
+    await waitFor('Host reload', async () => (await json(c.local, '/v1/models?configured=1', localKey)).revision === 'b'.repeat(32));
+    assert.deepEqual((await page('/refresh')).models.map(m => m.id).sort(), inventory);
+    assert.equal(await adapterURL(), url, 'Refreshing the catalog replaced the running transport');
+    console.log('Hot-loaded GPT and GLM through one model refresh; adapter stayed connected');
+  }
+  const all = await waitFor('model registration', async () => {
     const items = await models();
-    return items.length === 3 && items;
+    return items.length === inventory.length && items;
   });
-  const native = new Set(['openai', 'zhipuai-coding-plan', 'zhipuai', 'deepseek']);
+  assert.deepEqual(all.map(m => m.id).sort(), inventory);
+  if (!split) {
+    assert.deepEqual((await api('provider')).data.filter(p => p.id.startsWith('turngate')).map(p => [p.id, p.name]),
+      [['turngate', 'Turngate']]);
+    for (const { id, base, input, tier } of codex) {
+      const entry = all.find(m => m.id === id);
+      assert.equal(entry.modelID, base);
+      assert.equal(entry.body?.service_tier, tier);
+      assert.deepEqual(entry.limit, { context: input + 128000, input, output: 128000 });
+    }
+  }
+  const found = all.filter(m => expectedCatalog[m.id]);
+  const native = new Set(['openai', 'zhipuai-coding-plan', 'zai-coding-plan', 'zhipuai', 'zai', 'deepseek']);
   assert.ok(!(await api('provider')).data.some(p => native.has(p.id)), 'Unexpected active vendor connection');
-  console.log('Discovered without vendor logins', found.map(m => [m.id, m.limit.context]));
+  console.log('Discovered under Turngate without vendor logins', all.map(m => [m.id, m.limit.context]));
   for (const m of found) {
-    assert.equal(m.id, ids[m.providerID.slice('turngate-'.length)]);
+    assert.equal(m.providerID, providerFor(Object.keys(ids).find(v => ids[v] === m.id)));
     const expected = expectedCatalog[m.id];
     assert.equal(m.family, expected.family);
     assert.deepEqual(m.variants.map(v => v.id), expected.variants);
     assert.equal(m.experimental?.defaultVariant, expected.defaultVariant);
     console.log('OpenCode catalog:', m.id, m.family, expected.variants.join('/'), 'default:', expected.defaultVariant ?? 'unset');
-    assert.ok(m.limit.context >= 1_000_000, `Missing long context for ${m.id}`);
-    if (m.providerID !== 'turngate-gpt') {
+    if (split || m.id !== ids.gpt) assert.ok(m.limit.context >= 1_000_000, `Missing long context for ${m.id}`);
+    if (m.id !== ids.gpt) {
       assert.equal(m.compatibility?.maxTokensField, 'max_tokens');
       assert.equal(m.compatibility?.reasoningField, 'reasoning_content');
     }
@@ -320,7 +381,7 @@ async function verify() {
   const firstURL = await adapterURL();
   const status = await page('/status');
   assert.equal(status.connected, true);
-  assert.equal(status.models.length, 3);
+  assert.deepEqual(status.models.map(m => m.id).sort(), inventory);
   const glm = status.models.find(m => m.id === ids.glm);
   assert.equal(glm.limit.context, found.find(m => m.id === ids.glm).limit.context);
   const rename = { id: ids.glm, name: 'Fixture GLM', context: 512000 };
@@ -328,7 +389,7 @@ async function verify() {
   await waitFor('edited model', async () => (await models()).some(m =>
     m.id === ids.glm && m.name === rename.name && m.limit.context === rename.context));
   await page('/edit', { id: ids.glm, hidden: true });
-  await waitFor('hidden model', async () => (await models()).length === 2 && !(await models()).some(m => m.id === ids.glm));
+  await waitFor('hidden model', async () => (await models()).length === inventory.length - 1 && !(await models()).some(m => m.id === ids.glm));
   await page('/edit', { id: ids.glm, name: '', context: null });
   await page('/edit', { id: '*', hidden: false });
   await waitFor('restored model', async () => (await models()).some(m =>
@@ -342,14 +403,14 @@ async function verify() {
     const prompt = id === ids.deepseek ? large : 'fixture';
     const before = await c.metrics();
     const result = await api('experimental/generate/text', 'POST', { model: { providerID, id }, prompt });
-    const expected = 'ok'.repeat(providerID === 'turngate-gpt' ? 1 : 64);
+    const expected = 'ok'.repeat(id === ids.gpt ? 1 : 64);
     assert.ok(result.data.text === expected, `Incomplete generated text for ${providerID}`);
     if (id === ids.deepseek) {
       const sent = (await c.metrics()).up - before.up;
       assert.ok(sent < large.length / 2, 'Installed connector unexpectedly sent an uncompressed large request');
       console.log('Large synthetic prompt bytes / Relay input bytes:', large.length, sent);
     }
-    console.log('Native generation verified', providerID);
+    console.log('Native generation verified', providerID, id);
   }
   const ledger = await json(c.baseURL, '/usage', c.key);
   assert.ok(total(ledger.days, 'deepseek').Bytes >= large.length);
@@ -369,14 +430,17 @@ async function verify() {
   assert.equal(quota.usage.windows['GPT · 5h'].usedPercent, 12);
   assert.ok(Object.keys(quota.usage.windows).every(name => !name.startsWith('GLM') && !/ · (today|measured|tokens)$/.test(name)));
   assert.ok(!quota.planLabel);
-  const [overview, activity] = await Promise.all([page('/overview'), page('/activity')]);
-  assert.equal(overview.today.Calls, 3);
-  assert.equal(overview.today.Measured, 3);
-  assert.equal(overview.quotas.find(q => q.label === 'GLM').status, 'unavailable');
-  assert.equal(overview.quotas.find(q => q.label === 'DeepSeek').windows.quota_CNY.valueLabel, '10.00 CNY');
+  const [{ today, quotas }, activity] = await Promise.all([
+    split ? page('/overview') : Promise.all([page('/today'), page('/quotas')]).then(([a, b]) => ({ ...a, ...b })),
+    page('/activity'),
+  ]);
+  assert.equal(today.Calls, 3);
+  assert.equal(today.Measured, 3);
+  assert.equal(quotas.find(q => q.label === 'GLM').status, 'unavailable');
+  assert.equal(quotas.find(q => q.label === 'DeepSeek').windows.quota_CNY.valueLabel, '10.00 CNY');
   assert.deepEqual(activity.days.at(-1), { date: ledger.today, known: true, value: 3, tokens: 102 + 2 * (12345 + 279) });
   console.log('Usage OK: 3 measured calls; 12% GPT, GLM unavailable, 10.00 CNY DeepSeek');
-  const model = { providerID: 'turngate-gpt', id: ids.gpt };
+  const model = { providerID: providerFor('gpt'), id: ids.gpt };
   const initial = found.map(({ providerID, id }) => ({ providerID, id, variant: id === ids.gpt ? 'xhigh' : 'max' }));
   initial.push({ ...model, variant: 'none' });
   const sessions = await Promise.all(initial.map(item => sessionTurn(item)));
@@ -394,7 +458,7 @@ async function verify() {
     assert.equal(counts.Failures, 0);
   }
   console.log('Four concurrent session replies, native tokens and Host aggregates verified');
-  const limited = { providerID: 'turngate-deepseek', id: ids.deepseek };
+  const limited = { providerID: providerFor('deepseek'), id: ids.deepseek };
   const requests = async () => (await (await fetch(c.upstream + '/stats')).json()).requests;
   for (const session of [false, true]) {
     const before = await requests();
@@ -417,7 +481,7 @@ async function verify() {
   await waitForUnload(firstURL);
   await checkState('invalid pairing');
   await api(path, 'PUT', { options: { apiKey: c.key } });
-  await waitFor('repaired pairing', async () => (await models()).length === 3);
+  await waitFor('repaired pairing', async () => (await models()).length === inventory.length);
   const secondURL = await adapterURL();
   const repaired = await api('experimental/generate/text', 'POST', { model, prompt: 'fixture' });
   assert.ok(repaired.data.text === 'ok', 'Generation after re-pairing failed');
@@ -436,6 +500,10 @@ async function verify() {
     console.log('Synthetic vendor verified native reasoning controls:', id, variants.map(v => v.id).join('/'));
   }));
   await verifyConfiguredVariants();
+  if (!split) {
+    await verifySpeeds();
+    await verifyExport(page, [rename.name, firstURL, secondURL]);
+  }
   const saved = await readFile(c.ledger, 'utf8');
   for (const marker of ['turngate-first-turn', 'turngate-second-turn', 'turngate-fixture.txt', 'turngate-file-receipt', 'turngate-reasoning-marker', 'call_1']) {
     assert.ok(!saved.includes(marker), 'Host ledger contains session or tool data');
@@ -447,6 +515,34 @@ async function verify() {
   assert.ok(!entries.some(file => file.endsWith('/SKILL.md')));
   await checkState('revocation');
   console.log('Device key absent from public API and plaintext state');
+}
+
+async function verifyExport(page, privateValues) {
+  const { file } = await page('/export');
+  assert.equal(dirname(file), join(env.HOME, 'Downloads'));
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const report = await readFile(file, 'utf8');
+  const snapshot = report.match(/operation=inventory result=ok .* visible=27\/27 models=(\S+)/);
+  assert.deepEqual(snapshot?.[1].split(',').sort(), inventory);
+  for (const op of ['inventory', 'refresh', 'hide', 'show_all', 'activity', 'today', 'quotas', 'responses', 'chat']) {
+    assert.ok(report.includes(`operation=${op} `), `Missing operation: ${op}`);
+  }
+  assert.match(report, /operation=chat result=http http=429 .*headers_avg_ms=\d+ .*model=deepseek-flash/);
+  // The native adapter can close immediately after response.completed, before
+  // HTTP EOF. Session output and successful Host settlement are checked above.
+  const timings = report.split('\n').filter(line => /operation=responses result=(ok|client_closed) http=200 count=1 .*headers_avg_ms=\d+ /.test(line));
+  for (const { id } of codex.filter(m => m.base === 'gpt-6.2-astra')) {
+    assert.equal(timings.filter(line => line.endsWith(` model=${id}`)).length, 1, `Expected one timing: ${id}`);
+  }
+  assert.match(report, /operation=hide result=ok .*model=glm-5\.4/);
+  assert.match(report, /operation=glm result=unavailable/);
+  assert.match(report, /operation=quotas result=partial http=200/);
+  for (const privateText of [...secrets, ...privateValues, 'turngate-first-turn', 'turngate-second-turn', 'turngate-file-receipt',
+    'turngate-reasoning-marker', 'turngate-fixture.txt', 'call_1', 'private provider detail', '10.00 CNY',
+    'NEVER_COPY', c.dir, 'synthetic code example']) {
+    assert.ok(!report.includes(privateText), 'Log contains private data');
+  }
+  console.log('Private 72-hour log export verified across re-pairing: catalog, changes, quota failures, HTTP 429 and timings');
 }
 
 async function checkState(stage) {

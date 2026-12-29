@@ -161,6 +161,9 @@ export async function openTransport(
       return fail(res, 404);
     }
     const started = performance.now();
+    let headersMs: number | undefined;
+    let route: string | string[] | undefined;
+    let tier: string | string[] | undefined;
     let outcome: Outcome | undefined;
     const controller = new AbortController();
     active.add(controller);
@@ -173,8 +176,11 @@ export async function openTransport(
       clearTimeout(timeout);
       active.delete(controller);
       const status = res.headersSent ? res.statusCode : 0;
-      const result = outcome ?? (!res.writableFinished ? 'cancelled' : status >= 400 ? 'http' : 'ok');
-      diagnostics?.add(scope, result, status, performance.now() - started);
+      // Native readers may stop at the terminal SSE event before HTTP EOF.
+      // A closed reader alone does not establish whether generation failed.
+      const result = outcome ?? (res.writableFinished ? (status >= 400 ? 'http' : 'ok')
+        : status ? 'client_closed' : 'cancelled');
+      diagnostics?.add(scope, result, status, performance.now() - started, headersMs, route, tier);
       if (!res.writableFinished) controller.abort();
     });
     try {
@@ -183,6 +189,7 @@ export async function openTransport(
       if (post) {
         const result = await payload(req, compress, zstd, controller.signal, diagnostics);
         if ('status' in result) return fail(res, result.status);
+        diagnostics?.add('compression', result.encoding, 0, performance.now() - started);
         body = result.data;
         headers['content-type'] = 'application/json';
         headers['content-length'] = String(body.length);
@@ -193,6 +200,11 @@ export async function openTransport(
       const outgoing = send({
         ...target, agent, method: req.method, path, headers, signal: controller.signal,
       }, incoming => {
+        headersMs = performance.now() - started;
+        if (post) {
+          route = incoming.headers['turngate-model'];
+          tier = incoming.headers['turngate-service-tier'];
+        }
         const status = incoming.statusCode ?? 502;
         if (status < 200 || status >= 300) {
           incoming.destroy();

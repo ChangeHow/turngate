@@ -2,18 +2,15 @@ import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { setupSummary, setTheme } from './summary.js';
 import { prependBrand } from './brand.js';
-import type { DisplayModel, PagePath, PageResponses, UnknownObject } from '../src/contracts.js';
+import type { DisplayModel, PagePath, PageResponses, UnknownObject, Vendor } from '../src/contracts.js';
 
-declare const __ICONS__: Record<'Eye' | 'EyeOff' | 'Pencil' | 'RefreshCw', string>;
-declare const __VERSION__: string;
+declare const __ICONS__: Record<'ChevronDown' | 'Download' | 'Eye' | 'EyeOff' | 'Pencil' | 'RefreshCw', string>;
 
 const host = connectHost();
 const $ = (id: string) => document.getElementById(id)!;
-const main = document.querySelector('main')!;
-const showSummary = setupSummary(request, icon);
+const modelSection = $('models');
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 }).format;
 let mounted = false;
-let lastFailure = '';
 
 function node<T extends keyof HTMLElementTagNameMap>(tag: T, text: string | null, className?: string) {
   const el = document.createElement(tag);
@@ -23,85 +20,48 @@ function node<T extends keyof HTMLElementTagNameMap>(tag: T, text: string | null
 }
 
 async function request<P extends PagePath>(path: P, body: UnknownObject = {}): Promise<PageResponses[P]> {
-  try {
-    const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
-    if (result.status !== 200) throw Error();
-    return JSON.parse(result.body);
-  } catch {
-    if (path !== '/diagnostics') lastFailure = `panel: ${path} unavailable`;
-    throw Error('Service unavailable');
-  }
+  const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
+  if (result.status !== 200) throw Error('Service unavailable');
+  return JSON.parse(result.body);
 }
 
-const feedback = document.querySelector<HTMLDetailsElement>('#feedback')!;
-const report = document.querySelector<HTMLTextAreaElement>('#report')!;
-const issue = document.querySelector<HTMLButtonElement>('#issue')!;
-const feedbackStatus = $('feedback-status');
-const issueURL = 'https://github.com/ChangeHow/turngate/issues/new';
-let snapshot = 0;
-let manualCopy = false;
-feedback.ontoggle = async () => {
-  const current = ++snapshot;
-  manualCopy = false;
-  issue.disabled = true;
-  issue.textContent = '复制并打开 Issue';
-  report.value = '';
-  if (!feedback.open) return;
-  feedbackStatus.textContent = '正在读取…';
-  const data = await request('/diagnostics').catch(() => null);
-  if (snapshot !== current) return;
-  const details = data?.instances ? data.report : data ? 'plugin: unavailable' : 'service: unavailable';
-  report.value = ['### Turngate 诊断', '```text', `Connector v${__VERSION__} · ${new Date().toISOString()}`,
-    lastFailure, details, '```'].filter(Boolean).join('\n');
-  feedbackStatus.textContent = '';
-  issue.disabled = false;
-};
-
-issue.onclick = async () => {
-  issue.disabled = true;
+const exportButton = document.querySelector<HTMLButtonElement>('#export')!;
+const exportStatus = $('export-status');
+exportButton.insertAdjacentHTML('afterbegin', __ICONS__.Download);
+exportButton.onclick = async () => {
+  exportButton.disabled = true;
+  exportStatus.textContent = '正在导出最近 72 小时的日志…';
   try {
-    if (!manualCopy) {
-      try {
-        await host.writeClipboard(report.value);
-        feedbackStatus.textContent = '已复制，请粘贴到 Issue 正文。';
-      } catch {
-        report.select();
-        feedbackStatus.textContent = '请手动复制选中的报告，再打开 Issue。';
-        manualCopy = true;
-        issue.textContent = '打开 Issue';
-        return;
-      }
-    }
-    // The report stays off the URL and out of requests until the user pastes it.
-    await host.openUrl(issueURL);
+    const { file } = await request('/export');
+    exportStatus.textContent = `已保存到 OpenChamber 主机：${file}`;
   } catch {
-    feedbackStatus.textContent = `请手动打开 ${issueURL}`;
+    exportStatus.textContent = '导出失败，请检查扩展服务和下载目录权限。';
   } finally {
-    issue.disabled = false;
+    exportButton.disabled = false;
   }
 };
 
 async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObject = {}) {
-  if (main.inert) return;
-  main.inert = true;
-  main.setAttribute('aria-busy', 'true');
+  if (modelSection.inert) return;
+  modelSection.inert = true;
+  modelSection.setAttribute('aria-busy', 'true');
+  refreshModels.disabled = path !== '/edit';
   $('message').textContent = '';
   try {
     const { error, warning, connected, models } = await request(path, body);
     $('message').textContent = error || warning || '';
     if (error) return;
-    if (connected && ($('summary').hidden || path === '/refresh')) showSummary();
-    $('summary').hidden = !connected;
-    $('models').hidden = !connected;
+    $('list').hidden = !connected;
     $('bulk').hidden = !connected;
-    $('list').replaceChildren(...models.map(row));
+    $('list').replaceChildren(...groups(models));
     $('count').textContent = connected ? `${models.filter(m => !m.hidden).length} / ${models.length}` : '';
     if (!models.length) $('list').textContent = '网关尚未配置可用模型。';
   } catch {
     $('message').textContent = '连接服务失败，请检查扩展权限和 OpenCode 状态后刷新。';
   } finally {
-    main.inert = false;
-    main.setAttribute('aria-busy', 'false');
+    refreshModels.disabled = false;
+    modelSection.inert = false;
+    modelSection.setAttribute('aria-busy', 'false');
   }
 }
 
@@ -115,15 +75,54 @@ function icon(name: keyof typeof __ICONS__, title: string, click: () => void) {
   return button;
 }
 
+const folded = new Set<Vendor>();
+const titles = { gpt: 'OpenAI', glm: '智谱 GLM', deepseek: 'DeepSeek' };
+
+function groups(models: DisplayModel[]) {
+  const sections = [];
+  for (const vendor of Object.keys(titles) as Vendor[]) {
+    const entries = models.filter(m => m.vendor === vendor);
+    if (!entries.length) continue;
+    const section = node('section', null, 'provider');
+    const heading = node('h3', null);
+    const toggle = node('button', titles[vendor]);
+    toggle.type = 'button';
+    prependBrand(toggle, vendor);
+    const arrow = node('span', null, 'chevron');
+    arrow.innerHTML = __ICONS__.ChevronDown;
+    toggle.append(node('small', `${entries.filter(m => !m.hidden).length} / ${entries.length}`), arrow);
+    const list = node('div', null, 'provider-models');
+    list.id = `models-${vendor}`;
+    toggle.setAttribute('aria-controls', list.id);
+    const sync = () => {
+      list.hidden = folded.has(vendor);
+      toggle.setAttribute('aria-expanded', String(!list.hidden));
+    };
+    toggle.onclick = () => {
+      if (list.hidden) folded.delete(vendor);
+      else folded.add(vendor);
+      sync();
+    };
+    sync();
+    list.append(...entries.map(row));
+    heading.append(toggle);
+    section.append(heading, list);
+    sections.push(section);
+  }
+  return sections;
+}
+
 function row({ id, name, limit, hidden, alias, context }: DisplayModel) {
   const item = node('div', null, 'item');
   const line = node('div', null, 'line');
   const tools = node('div', null, 'tools');
   const label = node('span', alias || name || id, hidden ? 'label dim' : 'label');
-  prependBrand(label, id);
-  label.title = id;
-  tools.append(node('small', `${compact(context || limit.context)} ctx · ${compact(limit.output)} out`),
-    icon('Pencil', '编辑模型', () => {
+  label.title = label.textContent === id ? id : `${label.textContent}\n${id}`;
+  const actions = node('div', null, 'row-actions');
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', `${label.textContent} 操作`);
+  tools.append(node('small', `${compact(context || limit.context)} ctx · ${compact(limit.output)} out`), actions);
+  actions.append(icon('Pencil', '编辑模型', () => {
       const open = item.querySelector('.editor');
       if (open) return open.remove();
       const editor = node('div', null, 'editor');
@@ -150,12 +149,14 @@ function row({ id, name, limit, hidden, alias, context }: DisplayModel) {
   return item;
 }
 
+const refreshModels = icon('RefreshCw', '刷新模型', () => update('/refresh'));
 host.onReady(ctx => {
   applyHostReady(ctx, document.documentElement);
   setTheme(ctx.theme.mode);
   if (mounted) return;
   mounted = true;
-  $('actions').append(icon('RefreshCw', '刷新模型', () => update('/refresh')));
+  setupSummary(request, icon);
+  $('actions').append(refreshModels);
   const hide = node('button', '全部隐藏', 'bulk-action');
   const separator = node('span', '/');
   const show = node('button', '全部显示', 'bulk-action');

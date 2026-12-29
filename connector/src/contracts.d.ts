@@ -22,6 +22,7 @@ export interface UsageResult {
 export type QuotaResult = { ok: true; data: UsageResult } | { ok: false; error: { message: string } };
 
 export interface DisplayModel {
+  vendor: Vendor;
   id: string;
   name: string;
   limit: { context: number; output: number };
@@ -47,8 +48,13 @@ export interface DayTotals {
   Cached: number;
 }
 
-export interface Overview {
-  quotas: { label: string; status: string; windows: Record<string, UsageWindow> }[];
+export interface Quota {
+  label: string;
+  status: string;
+  windows: Record<string, UsageWindow>;
+}
+
+export interface Today {
   today: DayTotals | null;
   unsaved: boolean;
 }
@@ -58,11 +64,12 @@ export interface Activity {
 }
 
 export interface PageResponses {
-  '/diagnostics': { instances: number; report: string };
+  '/export': { file: string };
   '/status': ModelStatus;
   '/refresh': ModelStatus;
   '/edit': ModelStatus;
-  '/overview': Overview;
+  '/quotas': { quotas: Quota[] };
+  '/today': Today;
   '/activity': Activity;
 }
 
@@ -79,6 +86,7 @@ export interface Model {
   id: string;
   modelID: string;
   providerID: string;
+  package: string;
   name: string;
   family?: string;
   type?: string;
@@ -89,6 +97,8 @@ export interface Model {
   limit: { context: number; output: number; [field: string]: unknown };
   capabilities: { tools: boolean; input: readonly string[]; output: readonly string[]; [field: string]: unknown };
   compatibility?: { reasoningField: string; maxTokensField: string };
+  settings?: UnknownObject;
+  body?: UnknownObject;
   variants: readonly ModelVariant[];
   experimental?: { defaultVariant?: string };
 }

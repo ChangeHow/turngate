@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, on, once } from 'node:events';
-import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -8,8 +9,8 @@ import { test } from 'node:test';
 import plugin from './dist/plugin/index.js';
 import { baseURL, gatewayKey, getJSON, quotaProvider } from './dist/gateway.js';
 import { catalog, forClient } from './dist/compat/catalog.js';
-import { openCode } from './dist/compat/opencode.js';
-import { registerProviders } from './dist/plugin/models.js';
+import { configuredVariants, openCode } from './dist/compat/opencode.js';
+import { registerProvider } from './dist/plugin/models.js';
 import { activity, readNativeUsage, readUsage, usageReader } from './dist/usage.js';
 import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
@@ -110,8 +111,10 @@ test('registration reads inactive templates and only forwards supported reasonin
     return providers;
   }
   const providers = register();
-  assert.deepEqual(providers.map(p => p.info.id), ['turngate-gpt', 'turngate-glm', 'turngate-deepseek']);
-  assert.deepEqual(providers.map(p => p.info.package), [
+  assert.deepEqual(providers.map(p => p.info.id), ['turngate']);
+  assert.equal(providers[0].info.name, 'Turngate');
+  assert.equal(providers[0].info.integrationID, 'turngate');
+  assert.deepEqual(providers[0].models.map(m => m.package), [
     '@opencode/ai/providers/openai/responses',
     '@opencode/ai/providers/openai-compatible',
     '@opencode/ai/providers/openai-compatible',
@@ -128,9 +131,9 @@ test('registration reads inactive templates and only forwards supported reasonin
     { id: 'deep', settings: { reasoningEffort: 'high', reasoningSummary: 'detailed' } },
     { id: 'low', settings: { reasoningEffort: 'low' } },
   ]);
-  for (const { models } of providers.slice(1)) {
-    assert.equal(models[0].limit.context, 32768);
-    assert.deepEqual(models[0].compatibility, { reasoningField: 'reasoning_content', maxTokensField: 'max_tokens' });
+  for (const model of providers[0].models.slice(1)) {
+    assert.equal(model.limit.context, 32768);
+    assert.deepEqual(model.compatibility, { reasoningField: 'reasoning_content', maxTokensField: 'max_tokens' });
   }
   assert.equal(JSON.stringify(providers).includes('NEVER_COPY'), false);
   const original = providers[0].models[0];
@@ -163,12 +166,66 @@ test('registration reads inactive templates and only forwards supported reasonin
   assert.deepEqual(refreshed[0].models[0].variants, []);
 });
 
+test('one Codex route exposes its native speed choices with independent preferences and bounded input', () => {
+  const id = 'gpt-6.2-astra';
+  const route = { ...routes[0], id, inputLimit: 272000 };
+  const source = {
+    id, modelID: id, providerID: 'openai', name: 'GPT-6.2 Astra', type: 'chat', family: 'gpt-astra',
+    time: { released: 1 }, limit: { context: 1050000, input: 922000, output: 128000 },
+    capabilities: { tools: true, input: ['text', 'image'], output: ['text'] },
+    variants: [{ id: 'low', settings: { reasoningEffort: 'low' } }],
+  };
+  const fast = {
+    ...source, id: `${id}-fast`, name: `${source.name} Fast`, headers: { authorization: 'NEVER_COPY' },
+    body: { service_tier: 'priority', model: 'NEVER_COPY', store: true }, settings: { baseURL: 'NEVER_COPY' },
+  };
+  const ultra = {
+    ...source, id: `${id}-ultrafast`, name: `${source.name} Ultrafast`,
+    settings: { serviceTier: 'ultrafast', apiKey: 'NEVER_COPY' }, experimental: { speed: { base: id, id: 'ultrafast', faster: true } },
+  };
+  const models = new Map([source, fast, ultra, { ...source, id: `${id}-flex`, body: { service_tier: 'flex' } },
+    { ...source, id: `${id}-pro`, body: { reasoning: { mode: 'pro' } } },
+    { ...fast, id: 'unrelated-fast', modelID: 'unrelated' }].map(m => [m.id, m]));
+  let registered;
+  const editor = { get: key => key === 'openai' ? { models } : undefined, add: p => { registered = p; } };
+  const routesForPicker = catalog([route]);
+  const active = { ...fast, variants: [{ id: 'deep', settings: { reasoningEffort: 'high', apiKey: 'NEVER_COPY' } }] };
+  const provider = openCode(routesForPicker, baseURL, editor, configuredVariants(routesForPicker, [active]));
+  assert.deepEqual(provider.models.map(m => [m.id, m.modelID, m.body, m.variants.map(v => v.id)]), [
+    [id, id, undefined, ['low']],
+    [fast.id, id, { service_tier: 'priority' }, ['deep']],
+    [ultra.id, id, { service_tier: 'ultrafast' }, ['low']],
+  ]);
+  assert.ok(!JSON.stringify(provider).includes('NEVER_COPY'));
+  assert.equal(source.limit.context, 1050000);
+  for (const model of provider.models) assert.deepEqual(model.limit, { context: 400000, input: 272000, output: 128000 });
+  const rows = registerProvider(editor, provider, new Map([[id, { hidden: true }], [fast.id, { alias: 'Quick', context: 200000 }]]), 'TEST', routesForPicker);
+  assert.deepEqual(rows.map(m => m.vendor), ['gpt', 'gpt', 'gpt']);
+  assert.deepEqual(rows.map(m => m.name), [source.name, fast.name, ultra.name]);
+  assert.deepEqual(registered.models.map(m => [m.name, m.limit.context, m.body.service_tier]), [
+    ['Quick', 200000, 'priority'], [ultra.name, 400000, 'ultrafast'],
+  ]);
+  models.delete(ultra.id);
+  assert.deepEqual(openCode(routesForPicker, baseURL, editor).models.map(m => m.id), [id, fast.id]);
+  assert.equal(openCode(catalog([{ ...route, inputLimit: 0 }]), baseURL, editor).models[0].limit.context, 1050000);
+  assert.deepEqual(openCode(catalog([{ ...route, inputLimit: 2_000_000 }]), baseURL, editor).models[0].limit, source.limit);
+
+  // An explicit Host route takes precedence even when its ID resembles a local speed.
+  const explicit = openCode(catalog([route, { ...route, id: fast.id }]), baseURL, editor);
+  assert.deepEqual(explicit.models.map(m => [m.id, m.modelID, m.body]), [[id, id, undefined], [fast.id, fast.id, undefined]]);
+  for (const broken of [{ modelID: 'unrelated' }, { type: 'image' }, { body: {} },
+    { body: { service_tier: 'ultrafast' } }, { settings: { serviceTier: 'NEVER_COPY' } }]) {
+    models.set(fast.id, { ...fast, ...broken });
+    assert.deepEqual(openCode(routesForPicker, baseURL, editor).models.map(m => m.id), [id]);
+  }
+});
+
 test('Chat models follow their exact catalog entry across aliases and catalog changes', () => {
   const providers = catalog([
     { ...routes[1], id: 'glm-5.4' },
     { ...routes[2], id: 'deepseek-flash' },
   ]);
-  const [glm, deepseek] = forClient(providers, openCode(baseURL)).flatMap(p => p.models);
+  const [glm, deepseek] = openCode(providers, baseURL).models;
   for (const model of [glm, deepseek]) {
     assert.deepEqual(model.variants.map(v => v.body.reasoning_effort), ['low', 'high', 'max']);
   }
@@ -193,7 +250,8 @@ test('Chat models follow their exact catalog entry across aliases and catalog ch
       },
       add: p => models.push(...p.models),
     };
-    registerProviders(editor, forClient(providers, openCode(baseURL, editor)), new Map([[glm.id, { alias: 'GPT alias' }]]), 'TEST');
+    const rows = registerProvider(editor, openCode(providers, baseURL, editor), new Map([[glm.id, { alias: 'GPT alias' }]]), 'TEST', providers);
+    assert.equal(rows.find(m => m.alias === 'GPT alias').vendor, 'glm');
     return models;
   }
   const [plan, flash] = register();
@@ -216,6 +274,8 @@ test('Chat models follow their exact catalog entry across aliases and catalog ch
   assert.deepEqual(api.variants, []);
   assert.equal(fallback.family, undefined);
   assert.deepEqual(fallback.variants.map(v => v.id), ['low', 'high', 'max']);
+  templates.set('zai-coding-plan', { ...glm, family: 'zai-plan-family', variants: [] });
+  assert.equal(register()[0].family, 'zai-plan-family');
 });
 
 test('one validated catalog can target clients with different native protocols and configuration formats', () => {
@@ -229,9 +289,11 @@ test('one validated catalog can target clients with different native protocols a
   assert.deepEqual(forClient(providers, responsesOnly), [[{ slug: 'gpt-test' }, { slug: 'second' }]]);
   assert.deepEqual(forClient(providers, { '/chat/completions': group => group.vendor }), ['glm', 'deepseek']);
   assert.deepEqual(forClient(providers, {}), []);
-  const native = forClient(providers, openCode(baseURL));
-  assert.deepEqual(native.flatMap(p => p.models.map(m => m.modelID)), ['gpt-test', 'second', 'glm-test', 'deepseek-test']);
-  assert.ok(native.every(p => p.info.settings.baseURL === baseURL));
+  const native = openCode(providers, baseURL);
+  assert.deepEqual(native.models.map(m => m.modelID), ['gpt-test', 'second', 'glm-test', 'deepseek-test']);
+  assert.equal(native.info.settings.baseURL, baseURL);
+  assert.ok(native.models.every(m => m.providerID === 'turngate'));
+  assert.equal(openCode([], baseURL), undefined);
   assert.ok(!JSON.stringify([providers, native]).includes('NEVER_COPY'));
 });
 
@@ -255,7 +317,8 @@ test('unsaved counts and interruptions stay in the panel; native Usage reads onl
   assert.deepEqual(Object.keys(card.usage.windows), ['GPT · 5h', 'GPT · 每周', 'DeepSeek']);
   assert.equal(card.usage.windows.DeepSeek.valueLabel, '¥-0.01');
   assert.equal(card.planLabel, null);
-  const overview = await reader.overview();
+  const overview = await reader.today();
+  assert.deepEqual(observed.map(request => request.url), [`${baseURL}/quota`, `${baseURL}/usage`]);
   assert.equal(overview.unsaved, true);
   assert.equal(overview.today.Failures, 1);
   assert.equal(overview.today.Interrupted, 1);
@@ -289,11 +352,11 @@ test('page and Usage share only pending reads, filter inactive plans and retain 
   daily.days[daily.today].glm = { Calls: 2, Failures: 1, Interrupted: 1, Measured: 2, Input: 40, Output: 5, Cached: 10, Bytes: 55 };
   const plans = { glm: quota.glm, deepseek: quota.deepseek };
   const reader = usageReader(key, signal(), fixtureFetch({ '/quota': plans, '/usage': daily }, observed));
-  const [overview, card, calendar] = await Promise.all([reader.overview(), reader.native(), reader.activity()]);
+  const [overview, card, calendar, today] = await Promise.all([reader.quotas(), reader.native(), reader.activity(), reader.today()]);
   assert.deepEqual(observed.map(request => request.url).sort(), [`${baseURL}/quota`, `${baseURL}/usage`]);
   assert.deepEqual(overview.quotas.map(q => [q.label, q.status]), [['GLM', 'unavailable'], ['DeepSeek', 'ok']]);
   assert.deepEqual(Object.keys(card.usage.windows), ['DeepSeek']);
-  assert.deepEqual(overview.today, { Calls: 5, Failures: 2, Interrupted: 1, Measured: 4, Input: 140, Output: 25, Cached: 40 });
+  assert.deepEqual(today.today, { Calls: 5, Failures: 2, Interrupted: 1, Measured: 4, Input: 140, Output: 25, Cached: 40 });
   assert.deepEqual(calendar.days.at(-1), { date: daily.today, known: true, value: 5, tokens: null });
   delete daily.days[daily.today].gpt;
   assert.equal((await reader.activity()).days.at(-1).tokens, 45);
@@ -307,7 +370,7 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   const reader = usageReader(key, signal(), fixtureFetch({
     '/quota': Error('upstream details'), '/usage': { today: usage.today, days: {} },
   }), baseURL, () => ['deepseek']);
-  const overview = await reader.overview();
+  const overview = await reader.quotas();
   assert.deepEqual(overview.quotas, [{ label: 'DeepSeek', status: 'unavailable', windows: {} }]);
   const card = await reader.native();
   assert.equal(card.usage, null);
@@ -318,6 +381,26 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   assert.ok(!JSON.stringify(denied).includes('upstream details'));
 });
 
+test('today and activity complete independently of a blocked quota refresh', async () => {
+  const pending = Promise.withResolvers();
+  const observed = [];
+  const reader = usageReader(key, signal(), async url => {
+    observed.push(url);
+    if (url.endsWith('/quota')) return pending.promise;
+    return Response.json({ today: usage.today, days: {} });
+  });
+  const quotas = reader.quotas();
+  try {
+    const [calendar, stats] = await Promise.all([reader.activity(), reader.today()]);
+    assert.equal(calendar.days.at(-1).value, 0);
+    assert.equal(stats.today.Calls, 0);
+    assert.deepEqual(observed, [`${baseURL}/quota`, `${baseURL}/usage`]);
+  } finally {
+    pending.resolve(Response.json(quota));
+  }
+  assert.equal((await quotas).quotas[1].status, 'unavailable');
+});
+
 test('page and native Usage keep reported windows and exact balances, excluding GLM MCP', async () => {
   const plans = {
     gpt: { status: 'ok', windows: [{ name: 'weekly', usedPercent: 100, resetAt: 1700000000123 }] },
@@ -325,7 +408,7 @@ test('page and native Usage keep reported windows and exact balances, excluding 
     deepseek: { status: 'ok', windows: [{ name: 'CNY', balance: '-0.01' }, { name: 'USD', balance: '0.00' }] },
   };
   const reader = usageReader(key, signal(), fixtureFetch({ '/quota': plans }));
-  const [page, native] = await Promise.all([reader.overview(), reader.native()]);
+  const [page, native] = await Promise.all([reader.quotas(), reader.native()]);
   assert.deepEqual(page.quotas, [
     { label: 'GPT', status: 'ok', windows: { quota_weekly: { usedPercent: 100, resetAt: 1700000000123 } } },
     { label: 'GLM', status: 'ok', windows: { quota_5h: { usedPercent: 0 }, quota_weekly: { usedPercent: 49 } } },
@@ -343,7 +426,7 @@ test('page and native Usage keep reported windows and exact balances, excluding 
   plans.deepseek.windows[0].balance = '12840.75';
   assert.equal((await reader.native()).usage.windows.DeepSeek.valueLabel, '¥12\u202f840.75');
   plans.glm.windows = [plans.glm.windows[0]];
-  assert.deepEqual((await reader.overview()).quotas[1], { label: 'GLM', status: 'unavailable', windows: {} });
+  assert.deepEqual((await reader.quotas()).quotas[1], { label: 'GLM', status: 'unavailable', windows: {} });
   plans.gpt = { status: 'unsupported' };
   plans.deepseek = { status: 'unavailable' };
   assert.deepEqual((await reader.native()).usage.windows, {});
@@ -433,14 +516,23 @@ test('service authenticates page and Usage requests and forwards only the fields
   let closeIPC, service;
   try {
     const bodies = [];
-    closeIPC = await listen(dir, async (body, path) => { bodies.push([path, body]); return { ok: true, data: { configured: true, ok: true, usage: { windows: {} } } }; });
+    closeIPC = await listen(dir, async (body, path) => {
+      bodies.push([path, body]);
+      if (path === '/status') return { connected: false, models: [] };
+      if (path === '/refresh') return { connected: true, warning: 'DO_NOT_FORWARD', models: [] };
+      if (path === '/quotas') return { quotas: [{ status: 'ok' }, { status: 'unavailable' }] };
+      if (path === '/today') return { today: null, unsaved: false };
+      if (path === '/activity') return { days: [] };
+      if (path === '/edit') return { connected: true, models: [] };
+      return { ok: true, data: { configured: true, ok: true, usage: { windows: {} } } };
+    });
     const [entry] = await readdir(dir);
     const metadata = JSON.parse(await readFile(join(dir, entry)));
     assert.deepEqual(Object.keys(metadata), ['socket']);
     assert.equal((await stat(join(dir, entry))).mode & 0o777, 0o600);
     assert.equal((await stat(metadata.socket)).mode & 0o777, 0o600);
     const token = 'synthetic-service-token';
-    service = startService({ OPENCHAMBER_SERVICE_DATA_DIR: dir, OPENCHAMBER_SERVICE_PORT: '0', OPENCHAMBER_SERVICE_TOKEN: token });
+    service = startService({ OPENCHAMBER_SERVICE_DATA_DIR: dir, OPENCHAMBER_SERVICE_PORT: '0', OPENCHAMBER_SERVICE_TOKEN: token, HOME: dir });
     await once(service, 'listening');
     const url = `http://127.0.0.1:${service.address().port}`;
     assert.equal((await fetch(`${url}/health`)).status, 401);
@@ -455,11 +547,27 @@ test('service authenticates page and Usage requests and forwards only the fields
     const fields = { id: 'glm-test', name: 'Work', context: 16000 };
     const request = { method: 'POST', body: JSON.stringify({ ...input, ...fields }) };
     assert.equal((await fetch(url + '/edit', request)).status, 401);
-    for (const path of ['/status', '/refresh', '/overview', '/activity', '/edit', '/diagnostics']) {
+    for (const path of ['/status', '/refresh', '/quotas', '/today', '/activity', '/edit']) {
       const res = await fetch(url + path, { ...request, headers: { authorization: `Bearer ${token}` } });
       assert.equal(res.status, 200);
       assert.deepEqual(bodies.at(-1), [path, path === '/edit' ? fields : {}]);
     }
+    assert.equal((await fetch(url + '/export', request)).status, 401);
+    const auth = { ...request, headers: { authorization: `Bearer ${token}` } };
+    assert.equal((await fetch(url + '/diagnostics', auth)).status, 404);
+    assert.equal((await fetch(url + '/overview', auth)).status, 404);
+    const exported = await fetch(url + '/export', { ...auth, body: JSON.stringify({ file: join(dir, 'models.json'), ...input }) });
+    assert.equal(exported.status, 200);
+    const { file } = await exported.json();
+    assert.ok(file.startsWith(join(dir, 'Downloads', 'Turngate-')) && file.endsWith('.log'));
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    const log = await readFile(file, 'utf8');
+    assert.match(log, /operation=activity result=ok http=200/);
+    assert.match(log, /operation=status result=unavailable http=200/);
+    assert.match(log, /operation=refresh result=fallback http=200/);
+    assert.match(log, /operation=quotas result=partial http=200/);
+    assert.match(log, /operation=today result=unavailable http=200/);
+    for (const secret of [token, 'DO_NOT_FORWARD', 'Work', 'glm-test', dir]) assert.ok(!log.includes(secret));
     assert.equal(bodies.length, 7);
     assert.equal((await readFile(join(dir, entry), 'utf8')).includes(token), false);
   } finally {
@@ -469,22 +577,88 @@ test('service authenticates page and Usage requests and forwards only the fields
   }
 });
 
-test('diagnostics aggregate only classified counters across live locations, even with unexpected IPC fields', async t => {
+test('private rolling diagnostics retain classified operations across workspaces and restarts for 72 hours', async t => {
   const dir = await temp();
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const duration of [30, 70]) {
-    const diagnostics = new Diagnostics();
-    diagnostics.add('chat', 'reset', 502, duration);
-    const { counters } = diagnostics.snapshot();
-    t.after(await listen(dir, async () => ({ counters: [
-      { ...counters[0], message: key }, { ...counters[0], scope: key }, { ...counters[0], outcome: key },
-      { ...counters[0], status: key }, { ...counters[0], last: key },
-    ] })));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-25T12:00:00Z') });
+  const hour = 3600_000;
+  const old = new Diagnostics(dir);
+  old.add('setup', 'missing');
+  old.close();
+  t.mock.timers.tick(2 * hour);
+  const first = new Diagnostics(dir), second = new Diagnostics(dir);
+  t.after(() => second.close());
+  first.add('chat', 'reset', 502, 30, 10);
+  first.add('chat', 'reset', 502, 70, 16);
+  first.add(key, 'ok');
+  first.add('catalog', key);
+  first.add('chat', 'reset', key);
+  first.add('chat', 'ok', 200, key);
+  const privateID = 'gpt-5.4-private-customer';
+  first.inventory([
+    { id: 'gpt-6.1-sol' }, { id: key }, { id: privateID }, { id: 'glm-5.3-flash', hidden: true, alias: key },
+    { id: 'deepseek-v4-pro' }, { id: 'gpt-6.2-astra' }, { id: 'gpt-6.2-astra-ultrafast', hidden: true },
+  ]);
+  first.add('responses', 'ok', 200, 60, 30, 'gpt-6.2-astra', 'ultrafast');
+  first.add('responses', 'ok', 200, 40, 20, 'gpt-6.2-astra', key);
+  first.add('chat', 'http', 429, 80, 75, 'deepseek-v4-pro');
+  first.add('responses', 'ok', 200, 50, 25, privateID);
+  for (const unknown of [key, 'gpt-5.4-unknown', ['deepseek-v4-pro', key]]) {
+    first.add('responses', 'http', 503, 4, 3, unknown);
   }
-  const data = await call(dir, {}, '/diagnostics');
-  assert.equal(data.instances, 2);
-  assert.match(data.report, /chat \| reset \| 502 \| 2 \| 50\/70/);
-  assert.ok(!JSON.stringify(data).includes(key));
+  first.close();
+  t.mock.timers.tick(71 * hour);
+  second.add('refresh', 'ok', 200, 12);
+  const db = join(dir, 'runtime.sqlite');
+  assert.equal((await stat(db)).mode & 0o777, 0o600);
+  for (const file of await readdir(dir)) {
+    const stored = await readFile(join(dir, file));
+    assert.ok(!stored.includes(key) && !stored.includes(privateID), 'Unexpected private value in log storage');
+  }
+  const check = new DatabaseSync(db);
+  t.after(() => check.close());
+  // A corrupted local row may not turn into arbitrary text in the export.
+  check.prepare("UPDATE runtime SET scope=? WHERE scope='refresh'").run(key);
+  second.add('today', 'ok', 200, 12);
+  const { file } = await second.export(dir);
+  const text = await readFile(file, 'utf8');
+  assert.match(text, /Turngate Connector v\d.*72h/s);
+  assert.match(text, /operation=chat result=reset http=502 count=2 avg_ms=50 max_ms=70 headers_avg_ms=13 headers_max_ms=16/);
+  assert.match(text, /visible=5\/7 models=gpt-6.1-sol,custom,custom,~glm-5.3-flash,deepseek-v4-pro,gpt-6.2-astra,~gpt-6.2-astra-ultrafast/);
+  assert.match(text, /operation=responses result=ok http=200 .*headers_max_ms=30 model=gpt-6\.2-astra-ultrafast\n/);
+  assert.match(text, /operation=responses result=ok http=200 .*headers_max_ms=20 model=gpt-6\.2-astra\n/);
+  assert.match(text, /operation=chat result=http http=429 .* model=deepseek-v4-pro/);
+  assert.match(text, /operation=responses result=ok http=200 .*headers_max_ms=25\n/);
+  assert.match(text, /operation=responses result=http http=503 count=3 /);
+  assert.ok(!text.includes('gpt-5.4-unknown'));
+  assert.match(text, /operation=today result=ok/);
+  assert.equal(new Set(text.match(/instance=[a-f0-9]+/g)).size, 2);
+  assert.ok(!text.includes(key) && !text.includes(privateID) && !text.includes('operation=setup'));
+  assert.equal(check.prepare("SELECT count(*) AS n FROM runtime WHERE scope='setup'").get().n, 0);
+  t.mock.timers.tick(2 * hour);
+  const again = await second.export(dir);
+  assert.notEqual(again.file, file);
+  assert.ok(!(await readFile(again.file, 'utf8')).includes('operation=chat'));
+  assert.equal(await readFile(file, 'utf8'), text);
+});
+
+test('unsafe log storage does not break normal operations or overwrite files', async t => {
+  const dir = await temp();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const other = join(dir, 'other');
+  await writeFile(other, 'unchanged', { mode: 0o600 });
+  await symlink(other, join(dir, 'runtime.sqlite'));
+  const log = new Diagnostics(dir);
+  log.add('setup', 'local');
+  await assert.rejects(log.export(dir));
+  log.close();
+  assert.equal(await readFile(other, 'utf8'), 'unchanged');
+  await rm(join(dir, 'runtime.sqlite'));
+  const healthy = new Diagnostics(dir);
+  await assert.rejects(healthy.export('relative'));
+  await assert.rejects(healthy.export(other));
+  healthy.close();
+  assert.equal(await readFile(other, 'utf8'), 'unchanged');
 });
 
 test('Usage remains available after closing either workspace and skips an orphaned IPC socket', async t => {
@@ -537,11 +711,11 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     });
     const published = [];
     transforms[0]({ get: () => undefined, add: provider => published.push(provider) });
-    assert.equal(published.length, 3);
+    assert.equal(published.length, 1);
     assert.ok(typeof localToken === 'string' && localToken.length >= 32 && localToken !== key);
     variable = methods.get(published[0].info.id).names[0];
     for (const { info, models, sourceConnection } of published) {
-      assert.equal(models.length, 1);
+      assert.equal(models.length, 3);
       assert.deepEqual(methods.get(info.id), { type: 'env', names: [variable] });
       assert.deepEqual(sourceConnection, { type: 'env', name: variable });
     }
@@ -552,10 +726,10 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     for (const secret of [key, localToken]) assert.ok(!JSON.stringify(published).includes(secret));
     assert.ok(!Object.values(process.env).includes(key));
     assert.equal(reloads, 1);
-    assert.equal(hooks.length, 3);
+    assert.equal(hooks.length, 1);
     for (const { name, fn, options } of hooks) {
       assert.equal(name, 'retry');
-      assert.ok(options.providerID.startsWith('turngate-'));
+      assert.equal(options.providerID, 'turngate');
       const event = { decision: { retry: true, delay: 1000 } };
       fn(event);
       assert.deepEqual(event.decision, { retry: false });
@@ -563,10 +737,13 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     const bridgeDir = join(dir, 'guest-data', 'turngate-connector');
     const data = await call(bridgeDir, { v: 1, method: 'usage.read', provider: quotaProvider });
     assert.equal(data.data.usage.windows.DeepSeek.valueLabel, '¥10.00');
-    const report = await call(bridgeDir, {}, '/diagnostics');
-    assert.match(report.report, /glm \| unavailable/);
-    for (const secret of [key, localToken, target, '10.00 CNY', '¥10.00', 'glm-test']) assert.ok(!report.report.includes(secret));
-    assert.equal((await readdir(bridgeDir)).length, 1);
+    const log = new Diagnostics(bridgeDir);
+    const report = await readFile((await log.export(dir)).file, 'utf8');
+    log.close();
+    assert.match(report, /operation=glm result=unavailable/);
+    assert.match(report, /operation=retry result=disabled/);
+    for (const secret of [key, localToken, target, '10.00 CNY', '¥10.00', 'glm-test']) assert.ok(!report.includes(secret));
+    assert.equal((await readdir(bridgeDir)).filter(name => name.startsWith('bridge-')).length, 1);
     assert.ok(observed.every(({ url }) => [`${target}/models`, `${target}/quota`, `${target}/usage`].includes(url)));
     assert.ok(observed.every(({ options }) => options.headers.authorization === `Bearer ${key}`));
     await cleanup();
@@ -622,33 +799,64 @@ function transportContext(options = { gatewayURL: 'local', apiKey: key }) {
   };
 }
 
-test('private model preferences propagate to other workspaces and survive removal of the editing workspace', async t => {
+async function modelWorkspaces(t, ...contexts) {
   const root = await temp();
   const dir = join(root, 'guest-data', 'turngate-connector');
   const previous = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
   const close = [];
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = root;
   t.after(async () => {
     await Promise.all(close.map(fn => fn()));
     if (previous === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
     else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = previous;
     await rm(root, { recursive: true, force: true });
   });
-  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = root;
-  const source = { '/models': { data: routes.slice(1) } };
-  t.mock.method(globalThis, 'fetch', fixtureFetch(source));
-  const first = transportContext(), second = transportContext();
-  for (const { ctx } of [first, second]) {
-    close.push(await plugin.setup(ctx, async () => ({ baseURL, async close() {} })));
-  }
+  const source = { '/models': { data: routes.slice(2) } };
+  const observed = [];
+  t.mock.method(globalThis, 'fetch', fixtureFetch(source, observed));
+  for (const ctx of contexts) close.push(await plugin.setup(ctx, async () => ({ baseURL, async close() {} })));
   const page = (path, input = {}) => call(dir, input, path);
-  const original = await page('/status');
+  return { close, dir, source, observed, page };
+}
+
+test('manual refresh recovers a changed picker after a temporary provider reload failure', async t => {
+  const { ctx } = transportContext();
+  const list = ctx.model.list;
+  let cached, unavailable = false;
+  ctx.model.list = async () => cached ??= await list();
+  ctx.provider.reload = async () => {
+    if (unavailable) throw Error('temporary failure');
+    cached = undefined;
+  };
+  const { source, page } = await modelWorkspaces(t, ctx);
+  const ids = async () => (await ctx.model.list()).data.map(m => m.id);
+  assert.deepEqual(await ids(), ['deepseek-test']);
+  source['/models'] = { data: routes.slice(1) };
+  unavailable = true;
+  await assert.rejects(page('/refresh'));
+  unavailable = false;
+  const refreshed = await page('/refresh');
+  assert.deepEqual(refreshed.models.map(m => m.id), ['glm-test', 'deepseek-test']);
+  assert.deepEqual(await ids(), ['glm-test', 'deepseek-test']);
+});
+
+test('model refresh and private preferences reach other workspaces and survive closing the newest one', async t => {
+  const first = transportContext(), second = transportContext();
+  const { close, dir, source, observed, page } = await modelWorkspaces(t, first.ctx, second.ctx);
+  const otherModels = async () => (await first.ctx.model.list()).data;
+  assert.deepEqual((await otherModels()).map(m => m.id), ['deepseek-test']);
+  source['/models'] = { data: routes.slice(1), stale: ['deepseek', 'private-detail'] };
+  const original = await page('/refresh');
   const ids = routes.slice(1).map(route => route.id);
   assert.deepEqual(original.models.map(m => m.id), ids);
-  assert.deepEqual([...second.methods.keys()], ['turngate-glm', 'turngate-deepseek']);
+  assert.match(original.warning, /DeepSeek/);
+  assert.ok(!original.warning.includes('private-detail'));
+  await t.waitFor(async () => assert.deepEqual((await otherModels()).map(m => m.id), ids), { timeout: 3000 });
+  assert.ok(observed.every(({ url }) => url === `${baseURL}/models`));
+  assert.deepEqual([...second.methods.keys()], ['turngate']);
   const [id] = ids;
   const file = join(dir, 'models.json');
   const edit = input => page('/edit', { id, ...input });
-  const otherModels = async () => (await first.ctx.model.list()).data;
   const changed = await edit({ name: '  Work  ', context: 16000 });
   assert.equal(changed.models[0].alias, 'Work');
   await t.waitFor(async () => {
@@ -705,7 +913,9 @@ test('transport options and original device key bind discovery, native providers
     });
     const providers = [];
     context.transforms[0]({ get: () => undefined, add: provider => providers.push(provider) });
-    assert.ok(providers.every(provider => provider.info.settings.baseURL === targetURL && provider.models.length === 1));
+    assert.equal(providers.length, 1);
+    assert.equal(providers[0].info.settings.baseURL, targetURL);
+    assert.equal(providers[0].models.length, routes.length);
     const native = await call(join(dir, 'guest-data', 'turngate-connector'), { v: 1, method: 'usage.read', provider: quotaProvider });
     assert.equal(native.data.usage.windows['GPT · 5h'].usedPercent, 10);
     assert.deepEqual(observed.map(entry => entry.url).sort(), ['/models', '/quota'].map(path => `${targetURL}${path}`).sort());
@@ -713,7 +923,7 @@ test('transport options and original device key bind discovery, native providers
     await cleanup();
     await cleanup();
     assert.equal(closed, 1);
-    assert.equal(context.disposed(), 6);
+    assert.equal(context.disposed(), 4);
   } finally {
     await cleanup?.();
     globalThis.fetch = savedFetch;
@@ -779,7 +989,7 @@ test('dist is a standalone executable extension with no runtime dependencies or 
       assert.ok((await stat(join(dir, 'page', asset))).size > 0);
     }
     assert.match(await readFile(join(dir, panel.icon), 'utf8'), /<svg /);
-    assert.deepEqual(providerLogos, Object.fromEntries(routes.map(r => ['turngate-' + r.vendor, panel.icon])));
+    assert.deepEqual(providerLogos, { turngate: panel.icon });
     const notices = await readFile(join(dir, 'THIRD_PARTY_NOTICES'), 'utf8');
     assert.match(notices, /Magpie Connector[\s\S]*lucide-react[\s\S]*klauspost\/compress/);
     assert.match(notices, /@lobehub\/icons[\s\S]*Copyright \(c\) 2023 LobeHub/);
@@ -834,7 +1044,7 @@ test('manifest and Usage responses conform to the real OpenChamber SDK', {
       for (const model of provider.models) Model.Info.make(model);
     }
     console.log('Real SDK manifest and quota schemas passed');
-  `], { input: JSON.stringify({ manifest, results, providers: forClient(catalog(routes), openCode(baseURL)) }), encoding: 'utf8' });
+  `], { input: JSON.stringify({ manifest, results, providers: [openCode(catalog(routes), baseURL)] }), encoding: 'utf8' });
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /Real SDK manifest and quota schemas passed/);
 });

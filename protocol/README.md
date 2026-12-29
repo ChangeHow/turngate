@@ -39,13 +39,27 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | 方法与路径 | 响应 |
 | --- | --- |
 | `GET /health` | `{"ok":true}` |
-| `GET /v1/models` | `data` 列表，元素含唯一 `id`、`vendor` 和相对协议 `path` |
+| `GET /v1/models` | `data` 列表，元素含唯一 `id`、`vendor`、相对协议 `path` 和可选的 `inputLimit`；顶层可选 `stale` 列出暂时无法更新目录的厂商 |
 | `POST /v1/responses` | Responses 原协议 |
 | `POST /v1/chat/completions` | Chat Completions 原协议 |
 | `GET /v1/quota` | 按厂商分别返回 `status`（`ok`、`unavailable`、`unsupported`）和可选 `windows`。每项含 `name`、可选 `usedPercent` 和 `resetAt`（Unix 毫秒），或用 `name` 和十进制字符串 `balance` 表示货币余额 |
 | `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内 |
 
-模型 ID 在所有套餐内唯一，匹配 `^[A-Za-z0-9_./:-]{1,128}$`。`vendor` 为 `gpt`、`glm` 或 `deepseek`；`path` 为 `/responses` 或 `/chat/completions`，相对于 `/v1`。GPT 强制 `store:false`，拒绝 `background:true` 和非空托管 `conversation`；Codex 另要求 `stream:true`，补充缺失的 `instructions` 并移除 `max_output_tokens`。流式 Chat Completions 设置 `stream_options.include_usage:true`。
+### 模型发现
+
+模型 ID 在所有套餐内唯一，匹配 `^[A-Za-z0-9_./:-]{1,128}$`。`vendor` 为 `gpt`、`glm` 或 `deepseek`；`path` 为 `/responses` 或 `/chat/completions`，相对于 `/v1`。`inputLimit` 为正整数，单位为 Token，取自 Codex 可见模型的常规输入窗口 `context_window`。缺少该字段时沿用客户端模型限制。
+
+客户端只使用 Host 发布的基础路由。一个路由可对应多个选择器条目，例如 `gpt-6.2-astra-fast` 和 `gpt-6.2-astra-ultrafast` 都发送 `model: "gpt-6.2-astra"`，分别设置 `service_tier: "priority"` 和 `"ultrafast"`。Host 不解析选择器后缀。客户端不能用速度选项引入新的基础路由。
+
+托管 Host 在发现请求中并行更新动态目录，共享 5 秒期限，结果缓存 30 秒。`stale` 是厂商名数组，例如 `["gpt"]`；对应厂商保留上次可用目录，尚未成功读取时使用当前配置的初始模型。成功返回的空目录会撤下该厂商的路由。`data` 始终是本次发布的完整列表，客户端无需合并旧响应。显式环境变量模式只发布配置的模型。
+
+仅托管 Host 的回环 HTTP 入口将经设备鉴权的 `GET /v1/models?configured=1` 作为本机 CLI 配置回执。它返回初始 `data`、Host 进程号 `pid`、配置版本 `revision`（旧配置为空字符串）及本进程已完成的加载尝试数 `reloads`，不访问厂商。普通发现响应和远端 TLS 入口不包含这些管理字段。HTTP 请求不能触发账号切换。
+
+### 模型请求与用量
+
+GPT 强制 `store:false`，拒绝 `background:true` 和非空托管 `conversation`；Codex 另要求 `stream:true`，补充缺失的 `instructions` 并移除 `max_output_tokens`。流式 Chat Completions 设置 `stream_options.include_usage:true`。
+
+Host 命中模型路由后设置可选响应头 `Turngate-Model: <id>`，包括命中后返回的错误。值取自路由表。GPT 请求指定 `priority` 或 `ultrafast` 时，另用 `Turngate-Service-Tier` 标记请求的速度。Connector 只对本机已校验目录中识别出的标准 ID 和速度选项关联操作耗时，不向原生适配器转发这两个头。旧 Host 缺少这些头时仍可调用和统计耗时。
 
 未授权返回 401。模型和协议不匹配返回 404。Host 对不可解析或超限的请求返回 400；Connector 可提前返回 413 或 415。厂商 HTTP 错误保留 4xx/5xx 状态并丢弃原错误正文，Connector 将重定向和建立连接失败归为 502。HTTP 错误携带 `X-Should-Retry: false`，会话重试钩子也拒绝重试。传输中断后不补造成功事件。
 

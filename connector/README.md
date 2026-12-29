@@ -1,11 +1,11 @@
 # 使用方式
 
-Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度、模型偏好和诊断。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
+Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装：
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.2` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.1
+https://github.com/ChangeHow/turngate.git#v0.2.2
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -13,7 +13,7 @@ https://github.com/ChangeHow/turngate.git#v0.2.1
 1. 在家中 Host [为该设备签发 Key](../deploy/README.md#设备)。每台设备单独签发，方便日后吊销。
 2. 启用已安装的 Turngate 扩展并批准 `opencodePlugin` 和 `service`。
 3. 打开 Turngate → **Plugin options**，填写下表两项。请勿填入 OpenAI、GLM 或 DeepSeek 凭据。
-4. 保存后，模型选择器会出现 **Turngate GPT**、**Turngate GLM**、**Turngate DeepSeek** 中已配置的模型。打开侧栏 **Turngate** 管理模型，或在 **Settings → Usage** 选择 Turngate 查看明细。
+4. 保存后，当前源码版的模型选择器会在 **Turngate** 下列出 Host 发布且本机未隐藏的所有模型。打开侧栏 **Turngate** 管理模型，或在 **Settings → Usage** 选择 Turngate 查看明细。
 
 | 字段 | 远端设备 | OpenCode 与 Host 在同一台机器 |
 | --- | --- | --- |
@@ -22,11 +22,15 @@ https://github.com/ChangeHow/turngate.git#v0.2.1
 
 远端默认使用 TCP 9175。仅当部署使用其他数据端口时，在域名后加 `:端口`。插件从 Key 中读取 Host 的专用公开 CA 证书，在发送凭据前验证 TLS 1.3 和 `host.<网关域名>`。无需下载证书、指定路径或设置压缩参数。连接失败或缺少配置时不会回退到明文直连。`local` 显式选择固定回环地址 `http://127.0.0.1:9173/v1`。
 
-从 `v0.1.0` 升级时，先按[部署说明](../deploy/README.md#设备)准备 Host 和新 Key，再安装新版并填写两项。旧远端 Key 缺少证书信息。确认模型加载后在 Host 吊销旧授权。
-
-两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。模型列表每分钟刷新；401/403 会清空模型，暂时网络故障保留上次列表。修改 Plugin options 由宿主重新加载插件，无需手动改 OpenCode 配置。
+两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。模型列表每分钟刷新；401/403 会清空模型，暂时网络故障保留上次列表。修改 Plugin options 由宿主重新加载插件。
 
 要让 CLI 和 Web 看见同一批模型及会话，在 CLI 用 [`opencode --server <URL>`](https://opencode.ai/docs/cli#background-service) 指向同一个 OpenChamber 托管服务入口，并选择相同工作目录。使用该入口原有的访问控制。单独启动的 OpenCode 进程不会自动获得此扩展的配对密钥。
+
+## 升级到单一分组
+
+- `v0.2.1` 及更早版本按厂商分组。升级后，固定模型配置中的 `turngate-gpt/`、`turngate-glm/`、`turngate-deepseek/` 都改用 `turngate/`，后面的模型 ID 保持不变。例如 `turngate-gpt/gpt-5.4` 改为 `turngate/gpt-5.4`。旧会话或收藏若仍引用旧分组，需重新选择模型。扩展保留按模型 ID 保存的隐藏、别名和上下文偏好。
+- 从 `v0.1.0` 升级时，先按[部署说明](../deploy/README.md#设备)准备 Host 和新 Key，再安装新版并填写两项。旧远端 Key 缺少证书信息。确认模型加载后在 Host 吊销旧授权。
+- 模型范围由 Host 的[托管模型目录](../deploy/README.md#托管模型目录)或自行部署的白名单决定。OpenCode 内置模板只补充能力和档位。新增厂商后点「刷新模型」即可读取新目录，其他已打开的工作区也会在后台更新。部分厂商暂时不可用时，侧栏会提示沿用已有模型。
 
 # 原生 Usage
 
@@ -36,16 +40,24 @@ https://github.com/ChangeHow/turngate.git#v0.2.1
 
 # 侧栏
 
-- **每日调用**：按 Host 的日期展示近 53 周，从周日开始。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。某天缺少完整计量时隐藏该日的 Token 总数。单独刷新热力图只读账本。
+四个区域各有刷新按钮。刷新任一区域时，其余区域仍可操作。
+
+- **每日调用**：按 Host 的日期展示近 53 周，从周日开始。加载中和空账本也显示热力图，刷新失败时保留上次图表。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。某天缺少完整计量时隐藏该日的 Token 总数。单独刷新热力图只读账本。
 - **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。侧栏和原生 Usage 均隐藏 GLM MCP。DeepSeek 显示厂商返回的账户余额和币种。
 - **今日统计**：四项分别是调用次数、输入与输出 Token、缓存读取和已计量调用。数据来自经过 Host 的所有设备，缓存已包含在输入中。未计量调用不会补算，Host 有未落盘计数时显示提示。这里的数字不能代表整个厂商账号的历史用量。
 - **可用模型**：列表用 K、M、B 缩写上下文和输出上限，例如 `1,048,576` 显示为 `1.049M`。点铅笔可查看精确值、修改显示名称或收紧上下文上限。上限须在原模型的输出上限和上下文上限之间。恢复默认会清除名称和上下文覆盖；眼睛按钮单独控制选择器可见性。设置只影响本设备上的工作区，原始模型 ID、品牌、路由和历史统计保持不变。
 
-## 诊断与反馈
+## 导出日志
 
-遇到问题后，在重启插件前展开侧栏底部的「诊断与反馈」。查看报告，点「复制并打开 Issue」，将报告粘贴到 [GitHub Issue](https://github.com/ChangeHow/turngate/issues/new)，补充复现步骤后自行提交。剪贴板不可用时可手动复制。Issue 公开可见，请勿粘贴密钥、私有地址或对话内容。
+点击右上角「导出日志」，按按钮旁显示的路径取回 `Turngate-*.log`。文件写入**运行 OpenChamber 服务的主机**的 `~/Downloads/`，权限 `0600`。远程打开 Web 时也保存在该主机上。导出的文件由用户保管，不会自动上传或随运行日志过期。
 
-报告汇总本机仍在运行的工作区，包含版本、平台、实例数、固定事件分类、HTTP 状态、次数、平均和最大耗时及 UTC 时间。每个实例只在内存保留最多 64 组计数。报告不含请求头、密钥、对话、模型 ID、上游错误原文或工作区路径。插件不会自动提交，也不会把报告附到网址上。
+扩展在本机数据目录的 `runtime.sqlite` 中按分钟汇总，跨工作区和重启保留最近 72 小时。时间为 UTC，表示本组最后一次观测。排查时可按 `instance` 和时间查找：
+
+- `inventory`：按选择器条目统计可见数、总数和模型列表，包含 Fast 和 Ultrafast。`~` 表示本机隐藏，未识别的自定义 ID 显示为 `custom`。
+- `refresh`、`hide`、`edit`、`quotas` 等：操作结果、次数及平均和最大耗时。即使 `http=200`，`result=fallback` 也表示沿用已有数据，`partial` 表示只拿到部分厂商额度，`unavailable` 表示数据不可用。`operation=storage result=dropped` 表示有记录未能写入。
+- `responses`、`chat`：HTTP 状态、总耗时和收到响应头的耗时（毫秒）。仅对新 Host 命中且在本机目录中识别的标准模型标出 ID，匹配到速度选项时带有对应后缀。响应头耗时与首个生成 Token 的时间可能不同。`client_closed` 表示客户端在 HTTP 响应结束前关闭了读取端，正常读到流式结束事件也可能触发。判断生成是否失败时请结合会话结果和 Host 统计。
+
+运行日志不含对话、工具参数、附件、请求头、密钥、工作区路径、别名、余额或上游错误原文。分享前请检查文件内容。
 
 # 客户端兼容层
 
@@ -55,27 +67,31 @@ Host 的 `GET /v1/models` 统一返回模型 ID、厂商和原生协议路径。
 
 ## 模型族与推理档位
 
-每次 OpenCode 重新加载模型目录时，Connector 从同厂商、同 ID 的聊天模型读取 `family`、名称、发布时间、上下文与输出限制、输入输出和工具能力。GLM 优先使用智谱 Coding Plan 模板。设备无需登录厂商，修改显示名称也不会改变匹配结果。
+每次 OpenCode 重新加载模型目录时，Connector 从同厂商、同 ID 的聊天模型读取 `family`、名称、发布时间、上下文与输出限制、输入输出和工具能力。GLM 优先使用智谱或 Z.ai 的 Coding Plan 模板。设备无需登录厂商，修改显示名称也不会改变匹配结果。
+
+**模型数按可选项计算。** GPT 基础模型在 OpenCode 模板中有匹配的 Fast 或 Ultrafast 时，选择器和侧栏会单独列出。三者可以分别隐藏、改名或收紧上下文。以 `gpt-6.2-astra` 为例，选择 Fast 时仍向 Host 发送 `gpt-6.2-astra`，附带 `service_tier: "priority"`；Ultrafast 使用 `"ultrafast"`。没有对应速度模板时只列出已有选项。实际可用性和计费以厂商账号为准。
+
+托管 Host 发现的 Codex 输入上限会收紧本机模板的默认值。例如，输入 272K 加输出 128K 时显示 400K 上下文，输入 500K 加输出 128K 时显示 628K。不会自动启用扩展窗口。
 
 推理档位来自模板的 [`variants`](https://opencode.ai/docs/models#variants)，顺序跟随目录。档位名称可以与推理强度不同，例如 `deep` 可对应 `reasoningEffort: "high"`。若本机已有活动的同名厂商模型，插件在 OpenCode 合并配置后同步其可识别的推理选项。只有仍在列表中的档位才会作为 `experimental.defaultVariant` 提供给客户端。同步只保留推理强度、摘要、加密推理内容选项和思考开关，连接地址、凭据、请求头和其他请求覆盖项均不从模板复制。
 
-- GPT 使用 Responses 的 `reasoning.effort`，按目录设置自动摘要和加密推理内容。Host 强制 `store: false`。
+- GPT 使用 Responses 的 `reasoning.effort`，按目录设置自动摘要和加密推理内容。Host 强制 `store: false`。依赖 OpenAI 专属会话钩子的 `persistent` 模式不作为通用推理强度提供。
 - GLM 和 DeepSeek 使用 Chat Completions 的 `max_tokens` 和 `reasoning_content`。开启思考时按档位发送 `reasoning_effort` 和 `thinking.type: "enabled"`。GLM-5.4 还发送 `clear_thinking: false`，保留多轮思考上下文。DeepSeek Flash 的 `none` 发送 `thinking.type: "disabled"`，省略 `reasoning_effort`。
 
 找不到匹配模板时，模型族留空，默认上下文 32,768、输出 8,192，支持文本和工具。此时仅 `glm-5.4` 和 `deepseek-flash` 保留 `low`、`high`、`max` 三档。匹配的模板没有档位时列表保持为空。目录中的限制和档位不代表真实账号一定可用。
 
 # 协议与数据边界
 
-- GPT 使用原生 `@opencode/ai/providers/openai/responses` adapter；GLM、DeepSeek 使用原生 `@opencode/ai/providers/openai-compatible` Chat Completions adapter。模型 ID 原样传给 Host。Provider 显式使用 HTTP，关闭适配器层压缩。
+- GPT 使用原生 `@opencode/ai/providers/openai/responses` adapter；GLM、DeepSeek 使用原生 `@opencode/ai/providers/openai-compatible` Chat Completions adapter。请求中的 `model` 使用 Host 发布的基础 ID。Provider 显式使用 HTTP，关闭适配器层压缩。
 - 远端对至少 1,024 字节的未压缩请求使用随包 Go 程序，按[模型发现结果](../protocol/README.md#请求体编码)优先使用 zstd，旧 Host 使用 gzip。zstd 在 128 KiB 以下用最快档，从 128 KiB 起增加压缩强度，窗口随请求大小调整。只采用更小的结果，不跨请求共享字典。压缩进程不可用时发原文，TLS 校验不变。模型 POST 只发送一次。
 - 模型发现和 Usage 读取 `GET /v1/models`、`GET /v1/quota`、`GET /v1/usage`。模型请求走 `POST /v1/responses` 或 `POST /v1/chat/completions`。Connector 不直接访问厂商，禁止重定向和模型 POST 重试。
 - `/v1/quota` 使用统一结构：每个厂商为 `{status, windows}`，`status` 是 `ok`、`unsupported` 或 `unavailable`；窗口使用 `name`、可选 `usedPercent`、可选毫秒 `resetAt`、可选字符串 `balance`。窗口名不限于 `5h`、`weekly` 或货币名。
 - `/v1/usage` 使用 Host 的 `{today, unsaved, days}` 和大写 `Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached`、`Bytes`。日历和今日汇总包含所有设备的调用。
-- 侧栏并行读取额度与账本，两者独立降级；原生 Usage 只请求 `/v1/quota`。同一插件实例合并正在进行的读取，不缓存已完成的账号响应。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
+- 每日调用和今日统计分别读取 `/v1/usage`，厂商额度和原生 Usage 只请求 `/v1/quota`，刷新模型只请求 `/v1/models`。同一插件实例合并正在进行的同类读取，不缓存已完成的额度或账本响应。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
 - 配对密钥只通过 OpenChamber 的 secret option 交付给插件。不要把它填进 OpenCode 的 Provider settings、原生 integration key 或明文配置。原生适配器使用随机环境变量引用临时令牌，令牌仅允许该实例的模型 POST，不能读取用量或访问 Host。Shell 创建钩子移除这些临时变量，卸载时插件清除自己的变量。
 - 扩展不保存用量、提示词、输出、工具参数或上游错误。宿主数据目录内的扩展登记只含私有 IPC socket 的位置，`models.json` 只含模型偏好，均使用 `0600` 权限。
 
-原生 Usage 使用 `ext-turngate-connector`，manifest 中 `quota.providers` 为空数组，避免要求设备登录厂商。受宿主认证保护的 service 提供 `/health`、`/quota` 和侧栏的 `/status`、`/refresh`、`/edit`、`/overview`、`/activity`、`/diagnostics`，不接收模型请求。它通过权限为 `0600` 的 Unix socket 调用插件；socket 所在随机临时目录为 `0700`。每个工作区分别登记套接字，关闭其中一个不会停用其他工作区。只有插件读取 secret option，service 不转发宿主请求中的 credentials 集合。
+原生 Usage 使用 `ext-turngate-connector`，manifest 中 `quota.providers` 为空数组，避免要求设备登录厂商。受宿主认证保护的 service 提供 `/health`、`/quota` 和侧栏的 `/status`、`/refresh`、`/edit`、`/activity`、`/today`、`/quotas`、`/export`，不接收模型请求。`/export` 直接写文件，仅返回保存路径。其余业务请求通过权限为 `0600` 的 Unix socket 调用插件；socket 所在随机临时目录为 `0700`。每个工作区分别登记套接字，关闭其中一个不会停用其他工作区。只有插件读取 secret option，service 不转发宿主请求中的 credentials 集合。
 
 # 运行要求与验证
 
@@ -98,7 +114,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.1 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.2 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

@@ -50,7 +50,10 @@ func benchGateway(t testing.TB, up string) *gateway {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &gateway{models: []route{{ID: "fixture", Vendor: "deepseek", Path: "/chat/completions", adapter: plan{endpoint: up, credential: "upstream-test-only", prepare: chatUsage}}}, keys: []string{benchKey}, stats: stats, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}}
+	g := &gateway{keys: []string{benchKey}, stats: stats, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}}
+	g.active.Store(&routing{models: []route{{ID: "fixture", Vendor: "deepseek", Path: "/chat/completions",
+		adapter: plan{endpoint: up, credential: "upstream-test-only", prepare: chatUsage}}}})
+	return g
 }
 
 func benchRequest(client *http.Client, url string, payload []byte, zip bool, expected string) (time.Duration, time.Duration, error) {

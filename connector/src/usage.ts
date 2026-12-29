@@ -1,6 +1,6 @@
 import { baseURL, getJSON, object, vendors } from './gateway.js';
 import type { Diagnostics } from './diagnostics.js';
-import type { Activity, DayTotals, Fetch, Overview, UnknownObject, UsageResult, UsageWindow, Vendor } from './contracts.js';
+import type { Activity, DayTotals, Fetch, Quota, Today, UnknownObject, UsageResult, UsageWindow, Vendor } from './contracts.js';
 
 const labels = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
 const maxWindows = 32;
@@ -78,17 +78,33 @@ export function activity(data?: UnknownObject): Activity {
 }
 
 type ResponseData = Awaited<ReturnType<typeof getJSON>>;
+
+function today(data?: UnknownObject): Today {
+  const day = ledger(data);
+  return { today: day ? totals(day.days[day.today]) : null, unsaved: data?.unsaved === true };
+}
+
+function quotas({ data }: ResponseData, known: readonly Vendor[]) {
+  const quotas: Quota[] = [];
+  for (const vendor of vendors) {
+    if (data ? !Object.hasOwn(data, vendor) : !known.includes(vendor)) continue;
+    const windows = quotaWindows(vendor, data?.[vendor], maxWindows);
+    quotas.push({
+      label: labels[vendor], windows,
+      status: Object.keys(windows).length ? 'ok' : object(data?.[vendor])?.status === 'unsupported' ? 'unsupported' : 'unavailable',
+    });
+  }
+  return { quotas };
+}
+
 function project(key: string | null, quota: ResponseData, daily: ResponseData, known: readonly Vendor[]) {
   const result = {} as Record<Vendor, UsageResult>;
   const day = ledger(daily.data);
-  const overview: Overview = {
-    quotas: [], today: day ? totals(day.days[day.today]) : null, unsaved: daily.data?.unsaved === true,
-  };
   if (!key) {
     for (const vendor of vendors) result[vendor] = {
       ok: false, configured: false, error: 'Set Gateway domain and API Key in Plugin options.', usage: null,
     };
-    return { result, overview };
+    return result;
   }
   const rows = day && (day.days[day.today] === undefined ? {} : object(day.days[day.today]));
   const rejected = [quota.status, daily.status].some(status => status === 401 || status === 403);
@@ -98,10 +114,6 @@ function project(key: string | null, quota: ResponseData, daily: ResponseData, k
     // Host includes every configured vendor, including unavailable plans.
     // When that endpoint fails, retain the last model inventory and usage.
     const configured = quota.data ? Object.hasOwn(quota.data, vendor) : known.includes(vendor) || !!rows?.[vendor];
-    if (configured) overview.quotas.push({
-      label: labels[vendor], windows: { ...windows },
-      status: Object.keys(windows).length ? 'ok' : q?.status === 'unsupported' ? 'unsupported' : 'unavailable',
-    });
     const notices: string[] = [];
     if (!Object.keys(windows).length) notices.push(q?.status === 'unsupported' ? 'Quota unsupported' : 'Quota unavailable');
     const stats = object(rows?.[vendor]);
@@ -118,7 +130,7 @@ function project(key: string | null, quota: ResponseData, daily: ResponseData, k
     result[vendor] = { ok, configured, planLabel: notices.join(' · ') || null,
       ...(ok ? {} : { error: notices.join(' · ') }), usage: ok ? { windows } : null };
   }
-  return { result, overview };
+  return result;
 }
 
 // Separate digit groups with narrow non-breaking spaces. OpenChamber compacts
@@ -187,8 +199,9 @@ export function usageReader(
         if (path === '/quota') {
           for (const vendor of vendors) {
             const plan = object(response.data[vendor]);
-            if (plan?.status === 'unavailable') diagnostics.add(vendor, 'unavailable');
-            else if (plan?.status === 'ok' && !Object.keys(quotaWindows(vendor, plan)).length) diagnostics.add(vendor, 'invalid');
+            if (!plan) continue;
+            if (plan.status === 'unavailable' || plan.status === 'unsupported') diagnostics.add(vendor, plan.status);
+            else diagnostics.add(vendor, Object.keys(quotaWindows(vendor, plan)).length ? 'ok' : 'invalid');
           }
         } else if (!ledger(response.data)) diagnostics.add('usage', 'invalid');
         else if (response.data.unsaved === true) diagnostics.add('usage', 'unsaved');
@@ -198,14 +211,14 @@ export function usageReader(
     pending.set(path, request);
     return request;
   }
-  async function snapshot() {
-    const [quota, daily] = await Promise.all([read('/quota'), read('/usage')]);
-    return project(key, quota, daily, known());
-  }
   return {
     async activity() { return activity((await read('/usage')).data); },
-    async overview() { return (await snapshot()).overview; },
-    async vendors() { return (await snapshot()).result; },
+    async today() { return today((await read('/usage')).data); },
+    async quotas() { return quotas(await read('/quota'), known()); },
+    async vendors() {
+      const [quota, daily] = await Promise.all([read('/quota'), read('/usage')]);
+      return project(key, quota, daily, known());
+    },
     async native() { return native(await read('/quota'), !!key); },
   };
 }

@@ -30,9 +30,10 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 		name    string
 		windows []window
 	}
-	ch := make(chan result, len(g.models))
+	models := g.active.Load().models
+	ch := make(chan result, len(models))
 	pending := 0
-	for _, r := range g.models {
+	for _, r := range models {
 		if _, ok := out[r.Vendor]; ok {
 			continue
 		}
@@ -58,15 +59,18 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 	return out
 }
 
-func quotaReader(url, auth string, headers func(*http.Request), decode func([]byte) []window) readQuota {
+func quotaReader(url, auth string, authorize func(*http.Request) error, decode func([]byte) []window) readQuota {
 	return func(ctx context.Context, client *http.Client) []window {
 		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
 			return nil
 		}
-		req.Header.Set("Authorization", auth)
-		if headers != nil {
-			headers(req)
+		if authorize != nil {
+			if authorize(req) != nil {
+				return nil
+			}
+		} else {
+			req.Header.Set("Authorization", auth)
 		}
 		res, err := client.Do(req)
 		if err != nil {
@@ -86,18 +90,23 @@ func quotaReader(url, auth string, headers func(*http.Request), decode func([]by
 
 func percent(p *float64) bool { return p != nil && *p >= 0 && *p <= 100 }
 func codexQuota(b []byte) []window {
+	return codexQuotaForAccount(b, "")
+}
+
+func codexQuotaForAccount(b []byte, account string) []window {
 	type period struct {
 		Used  *float64 `json:"used_percent"`
 		Reset int64    `json:"reset_at"`
 		Span  int64    `json:"limit_window_seconds"`
 	}
 	var q struct {
-		Rate struct {
+		Account string `json:"account_id"`
+		Rate    struct {
 			Primary   period `json:"primary_window"`
 			Secondary period `json:"secondary_window"`
 		} `json:"rate_limit"`
 	}
-	if json.Unmarshal(b, &q) != nil {
+	if json.Unmarshal(b, &q) != nil || account != "" && q.Account != "" && account != q.Account {
 		return nil
 	}
 	var out []window

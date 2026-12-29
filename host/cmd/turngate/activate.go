@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,12 +51,14 @@ func (i installation) launch(action ...string) ([]byte, error) {
 	return exec.Command("/bin/launchctl", append(action, target)...).Output()
 }
 
-func (i installation) pid() string {
+func (i installation) pid() int {
 	out, err := i.launch("print")
 	if match := agentPID.FindSubmatch(out); err == nil && match != nil {
-		return string(match[1])
+		if pid, err := strconv.Atoi(string(match[1])); err == nil {
+			return pid
+		}
 	}
-	return ""
+	return 0
 }
 
 func (i installation) readLocal(path, token string, dst any) bool {
@@ -75,30 +79,87 @@ func (i installation) readLocal(path, token string, dst any) bool {
 	return res.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(dst) == nil
 }
 
-func (i installation) ready(previous, token string, p accounts.Profile) bool {
+type receipt struct {
+	Revision *string
+	Reloads  uint64
+	PID      int
+	Data     []struct{ ID string }
+}
+
+// A random revision distinguishes credential-only updates with identical
+// model IDs. This is a local, authenticated read, never a reload endpoint.
+func (i installation) receipt(token string) receipt {
+	var r receipt
+	if !i.readLocal("/v1/models?configured=1", token, &r) {
+		return receipt{}
+	}
+	return r
+}
+
+func (r receipt) matches(p accounts.Profile) bool {
+	if r.Revision == nil || *r.Revision != p.Revision || r.Reloads == 0 {
+		return false
+	}
 	env := p.Env(os.Getenv)
-	var expected []string
+	var expected, ids []string
 	for _, v := range providers {
 		if configured(p, v.id) {
 			expected = append(expected, strings.Split(env(strings.ToUpper(v.id)+"_MODELS"), ",")...)
 		}
 	}
+	for _, m := range r.Data {
+		ids = append(ids, m.ID)
+	}
+	slices.Sort(ids)
 	slices.Sort(expected)
-	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-		if pid := i.pid(); pid == "" || pid == previous {
-			continue
+	return slices.Equal(ids, expected)
+}
+
+func (i installation) waitReload(token string, before receipt, restoring *accounts.Profile) receipt {
+	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		r := i.receipt(token)
+		if r.PID != 0 && r.PID != before.PID {
+			return receipt{}
 		}
-		var models struct{ Data []struct{ ID string } }
-		if i.readLocal("/v1/models", token, &models) {
-			var ids []string
-			for _, m := range models.Data {
-				ids = append(ids, m.ID)
-			}
-			slices.Sort(ids)
-			return slices.Equal(ids, expected)
+		if r.Reloads > before.Reloads && (restoring == nil || r.matches(*restoring)) {
+			return r
 		}
 	}
-	return false
+	return receipt{}
+}
+
+func (i installation) hotApply(token string, pid int, old, next accounts.Profile, notify func() error) error {
+	before := i.receipt(token)
+	if !before.matches(old) {
+		return errors.New("无法核对运行中的账号或 Host 不支持热加载，请检查版本和 turngate logs。原服务保持不变")
+	}
+	// SIGUSR2 could terminate a wrapper that spawned the Host as a child.
+	// Only signal a LaunchAgent running the process that answered the probe.
+	if pid <= 0 || before.PID != pid {
+		return errors.New("LaunchAgent 与 Host 进程不一致，请检查启动器是否用 exec 启动新版 Host。原服务保持不变")
+	}
+	if err := accounts.Write(i.Label, accounts.Active, next); err != nil {
+		return errors.Join(err, accounts.Write(i.Label, accounts.Active, old))
+	}
+	var after receipt
+	if notify() == nil {
+		after = i.waitReload(token, before, nil)
+		if after.matches(next) {
+			return nil
+		}
+	}
+	if err := accounts.Write(i.Label, accounts.Active, old); err != nil {
+		return fmt.Errorf("热加载失败，未能还原钥匙串：%w", err)
+	}
+	if !after.matches(old) {
+		// A lost signal acknowledgment or a timed-out reload can still
+		// publish the new profile. Wait through that attempt for rollback.
+		before.Reloads = max(before.Reloads, i.receipt(token).Reloads)
+		if notify() != nil || !i.waitReload(token, before, &old).matches(old) {
+			return errors.New("已还原钥匙串，尚未确认 Host 恢复，请检查 turngate logs")
+		}
+	}
+	return errors.New("热加载失败，已保留原服务。新账号仍在待启用配置中")
 }
 
 func (i installation) activate(old, next accounts.Profile) (err error) {
@@ -106,7 +167,7 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 		return err
 	}
 	initial := i.pid()
-	if initial == "" {
+	if initial == 0 {
 		return errors.New("Host LaunchAgent 未运行，账号仍暂存于钥匙串")
 	}
 	// Finish the switch or restore the previous profile even if the SSH
@@ -124,10 +185,22 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 			err = errors.Join(err, fmt.Errorf("请手动吊销临时检查记录 %s", id))
 		}
 	}()
-	// The migration launcher can be waiting for the original trial binding
-	// without a live HTTP server. An active Host must have a clean ledger.
+	var revision [16]byte
+	rand.Read(revision[:])
+	next.Revision = hex.EncodeToString(revision[:])
+	if old != (accounts.Profile{}) {
+		return i.hotApply(token, initial, old, next, func() error {
+			if i.pid() != initial {
+				return errors.New("Host 进程已更换")
+			}
+			_, err := i.launch("kill", "SIGUSR2")
+			return err
+		})
+	}
+	// A legacy trial launcher has no managed Host to signal. Only this
+	// one-time migration needs a new process and a clean on-disk ledger.
 	socket, statErr := os.Lstat(filepath.Join(i.dir, "session.sock"))
-	waiting := old == (accounts.Profile{}) && statErr == nil && socket.Mode()&os.ModeSocket != 0
+	waiting := statErr == nil && socket.Mode()&os.ModeSocket != 0
 	var usage struct{ Unsaved *bool }
 	if !waiting && (!i.readLocal("/v1/usage", token, &usage) || usage.Unsaved == nil || *usage.Unsaved) {
 		return errors.New("无法确认用量已落盘，保留原服务。请检查 turngate logs")
@@ -136,8 +209,12 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 		return errors.Join(err, accounts.Write(i.Label, accounts.Active, old))
 	}
 	_, stopErr := i.launch("kill", "SIGTERM")
-	if stopErr == nil && i.ready(initial, token, next) {
-		return nil
+	if stopErr == nil {
+		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			if pid := i.pid(); pid != 0 && pid != initial && i.receipt(token).matches(next) {
+				return nil
+			}
+		}
 	}
 	if err := accounts.Write(i.Label, accounts.Active, old); err != nil {
 		return fmt.Errorf("切换失败，未能还原钥匙串：%w", err)
@@ -146,16 +223,10 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 		return errors.New("无法重启 Host，已还原钥匙串")
 	}
 	pid := i.pid()
-	if pid != "" {
+	if pid != 0 {
 		if _, err := i.launch("kill", "SIGTERM"); err != nil {
 			return errors.New("已还原钥匙串，无法确认运行中的 Host 配置，请检查服务")
 		}
 	}
-	if old == (accounts.Profile{}) {
-		return errors.New("切换失败，已还原试用配置，请通过原试用入口重新绑定")
-	}
-	if !i.ready(pid, token, old) {
-		return errors.New("已还原钥匙串，尚未确认 Host 恢复，请检查 turngate logs")
-	}
-	return errors.New("切换失败，已恢复原服务。新账号仍在待启用配置中")
+	return errors.New("切换失败，已还原试用配置，请通过原试用入口重新绑定")
 }

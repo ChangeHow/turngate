@@ -1,11 +1,11 @@
 * { box-sizing: border-box }
 body { margin: 0; background: var(--oc-bg); color: var(--oc-fg); font: 14px/1.5 var(--oc-font,system-ui) }
-main { max-width: 800px; margin: auto; padding: clamp(14px,4vw,36px) }
+main { max-width: 800px; margin: auto; padding: 16px }
 header, .line, footer, #bulk, .tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
 header, .line, footer { justify-content: space-between }
 header { gap: 12px }
 .logo { width: 36px; height: 36px; background: currentColor; mask: url(../turngate.svg) center / 34px no-repeat }
-h1 { font-size: 18px; margin: 0 auto 0 0 }
+h1 { font-size: 18px; line-height: 22px; margin: 0 auto 0 0; position: relative; top: -2px }
 h2 { font-size: 14px; margin: 0 }
 h1,h2 { font-weight: 600 }
 .model-heading { margin: 26px 0 10px }
@@ -14,11 +14,12 @@ h1,h2 { font-weight: 600 }
 #calendar .heatmap__row-labels { width: var(--weekday-width); margin: 0; padding-right: 8px }
 #calendar .heatmap__row-label { justify-content: flex-start }
 #calendar .heatmap__legend { justify-content: flex-end }
+#calendar .heatmap[data-heatmap-theme="dark"] { --empty-fg-weight: 15% }
 #calendar .heatmap {
   display: flex;
   gap: 8px;
-  --activity-empty: color-mix(in oklab, var(--oc-muted-surface) 65%, var(--oc-border));
-  --activity-1: color-mix(in oklab, var(--oc-primary) 32%, var(--activity-empty));
+  --activity-empty: color-mix(in srgb, var(--oc-fg) var(--empty-fg-weight, 11%), var(--oc-bg));
+  --activity-1: color-mix(in oklab, var(--oc-primary) 54%, var(--activity-empty));
   --activity-2: color-mix(in oklab, var(--oc-primary) 68%, var(--activity-empty));
   --activity-3: var(--oc-primary);
   --activity-4: color-mix(in oklab, var(--oc-primary) 68%, var(--oc-fg));
@@ -30,9 +31,8 @@ h1,h2 { font-weight: 600 }
 }
 #calendar .heatmap__cell-slot:focus-visible { outline-color: var(--oc-focus) }
 #calendar .heatmap__tooltip { white-space: pre-line }
-#usage { container-type: inline-size; border-bottom: 1px solid var(--oc-border); padding-bottom: 14px }
+#summary { container-type: inline-size; border-bottom: 1px solid var(--oc-border); padding-bottom: 16px }
 .limits { display: flex; flex-wrap: wrap; gap: 10px }
-.limits:not(:empty) { margin-bottom: 16px }
 .quota {
   flex: 1 1 138px; min-width: 0; padding: 13px 14px;
   border: 1px solid var(--oc-border); border-radius: 12px; background: var(--oc-subtle);
@@ -42,9 +42,9 @@ h1,h2 { font-weight: 600 }
   .quota:not(.wide) ~ .wide { order: 1 }
 }
 .quota h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600 }
-.quota h3, .item .label { display: flex; align-items: center; gap: 7px; min-width: 0 }
+.quota h3 { display: flex; align-items: center; gap: 7px; min-width: 0 }
 .brand-icon { display: flex; flex: none; font-size: 17px; pointer-events: none }
-.item .brand-icon { font-size: 16px }
+.brand-icon :is(svg, [fill]:not([fill="none"])) { fill: currentColor }
 .windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr)); gap: 14px 18px }
 .windows > div { min-width: 0; overflow-wrap: anywhere }
 .windows .value { font-size: 22px; line-height: 1.3; font-weight: 600; letter-spacing: -.025em }
@@ -62,6 +62,7 @@ h1,h2 { font-weight: 600 }
     transparent 0 5.5px, var(--oc-primary) 6px 6.6px, transparent 7px 8px);
   mask: linear-gradient(145deg, transparent 34%, black 77%); opacity: .24;
 }
+[data-oc-theme="dark"] .balance::before { opacity: .52; mask: linear-gradient(145deg, transparent 25%, black 70%) }
 .balance .value small { letter-spacing: normal }
 .stats { display: grid; grid-template-columns: 1.3fr 1.2fr 1fr 1fr; gap: 12px 20px }
 .stats > div { overflow-wrap: anywhere }
@@ -70,8 +71,8 @@ h1,h2 { font-weight: 600 }
 }
 .section-title { display: flex; align-items: center; gap: 5px }
 small { font-size: 12px; font-weight: 400; color: var(--oc-muted) }
-#message { color: var(--oc-warning-text) }
-#message:empty, [hidden] { display: none }
+#message { color: var(--oc-warning-text); font-size: 13px }
+#message:empty, #export-status:empty, [hidden] { display: none }
 .editor { border: 1px solid var(--oc-border); border-radius: 12px; padding: 12px 16px; margin-bottom: 10px }
 .item + .item { border-top: 1px solid var(--oc-border) }
 button { cursor: pointer }
@@ -80,14 +81,37 @@ label { display: grid; gap: 5px; margin-bottom: 12px; font-size: 13px }
 input, button { border-radius: 6px; font: inherit; padding: 6px 10px; border: 1px solid var(--oc-border); background: var(--oc-bg); color: inherit; min-width: 0 }
 input:focus-visible, button:focus-visible { outline: 2px solid var(--oc-focus) }
 .apply { background: var(--oc-primary); color: var(--oc-primary-fg) }
+.provider { --brand-size: 17.85px; margin-bottom: 20px }
+.provider:last-child { margin-bottom: 0 }
+.provider + .provider { border-top: 1px solid var(--oc-border); padding-top: 16px }
+.provider h3 { margin: 0 0 4px }
+.provider h3 button {
+  display: flex; align-items: center; width: 100%; gap: 8px; font-size: 18px; font-weight: 600;
+  padding: 0; border: none; background: transparent;
+}
+.provider .brand-icon { font-size: var(--brand-size) }
+.chevron { margin-left: auto; display: grid; place-items: center; width: 24px; height: 24px; color: var(--oc-muted) }
+.chevron svg { width: 16px; height: 16px; stroke-width: 1.8 }
+.provider button:hover .chevron { color: var(--oc-fg) }
+[aria-expanded="false"] .chevron svg { transform: rotate(-90deg) }
+.provider-models { margin-left: calc(var(--brand-size) + 8px) }
 .item > .line { padding: 9px 0; font-size: 13px; flex-wrap: nowrap }
-.item .label { overflow-wrap: anywhere }
-.item .tools { flex-shrink: 0; gap: 1px }
+.item .label { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.item .tools { flex: none; flex-wrap: nowrap; white-space: nowrap; gap: 1px }
 .tools small { margin-right: 6px }
 .icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; color: var(--oc-muted); background: transparent }
 .icon svg { width: 14px; height: 14px; stroke-width: 1.7 }
+.row-actions {
+  display: inline-flex; align-items: center; border: 1px solid var(--oc-border); border-radius: 5.6px;
+  background: color-mix(in srgb, var(--oc-fg) 3%, var(--oc-bg));
+}
+.row-actions .icon { width: 21.6px; height: 19.2px; border-radius: 5px 0 0 5px }
+.row-actions .icon + .icon { border-left: 1px solid var(--oc-border); border-radius: 0 5px 5px 0 }
+.row-actions .icon svg { width: 11.2px; height: 11.2px }
+.row-actions .icon:hover { color: var(--oc-fg) }
 .icon:disabled { cursor: wait; opacity: .6 }
 @media (prefers-reduced-motion: no-preference) {
+  .chevron svg { transition: transform .15s ease }
   .icon:disabled svg { animation: refresh 1s linear infinite }
 }
 @keyframes refresh { to { transform: rotate(360deg) } }
@@ -97,17 +121,12 @@ input:focus-visible, button:focus-visible { outline: 2px solid var(--oc-focus) }
 .bulk-action:hover { color: var(--oc-fg) }
 .dim { opacity: .5 }
 footer { margin-top: 12px; font-size: 13px }
-#feedback { margin-top: 20px; font-size: 13px; color: var(--oc-muted) }
-#feedback summary { cursor: pointer; width: fit-content }
-#feedback summary:hover, #feedback button { color: var(--oc-fg) }
-#feedback textarea {
-  display: block; width: 100%; resize: vertical; padding: 10px; border: 1px solid var(--oc-border);
-  border-radius: 8px; font: 12px/1.6 ui-monospace, monospace; color: var(--oc-fg); background: var(--oc-subtle);
+#export {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; font-size: 11px; line-height: 16px; font-weight: 500;
+  position: relative; top: -1px; background: #191a1e; color: #fff; border: 1px solid #ffffff24; border-radius: 6px;
 }
-#feedback small { overflow-wrap: anywhere; user-select: text }
-#feedback button:disabled { opacity: .6; cursor: wait }
-#feedback button:hover { background: var(--oc-hover) }
-main[aria-busy=true] { opacity: .72 }
-@media (max-width: 510px) {
-  .tools small { max-width: 82px; text-align: right }
-}
+#export svg { width: 12px; height: 12px }
+#export:hover { background: #303136 }
+#export:disabled { opacity: .7; cursor: wait }
+#export-status { display: block; margin-top: 8px; text-align: right; overflow-wrap: anywhere; user-select: text }
+#models[aria-busy=true] #list { opacity: .72 }

@@ -100,7 +100,7 @@ func TestNewPlanThroughPublicAPI(t *testing.T) {
 	}))
 	defer upstream.Close()
 	g := benchGateway(t, upstream.URL)
-	g.models = catalog(func(name string) string {
+	g.active.Load().models = catalog(func(name string) string {
 		if name == "EXTRA_MODELS" {
 			return "new-model"
 		}
@@ -154,7 +154,7 @@ func (f fixtureHTTP) RoundTrip(r *http.Request) (*http.Response, error) { return
 func TestPlanQuotaIsolation(t *testing.T) {
 	env := map[string]string{"GPT_MODELS": "one,two", "GLM_MODELS": "three", "DEEPSEEK_MODELS": "four", "CODEX_ACCESS_TOKEN": "a", "CODEX_ACCOUNT_ID": "account", "GLM_API_KEY": "b", "DEEPSEEK_API_KEY": "c"}
 	g := benchGateway(t, "")
-	g.models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
 	var calls atomic.Int32
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		calls.Add(1)
@@ -207,10 +207,56 @@ func TestCodexWeeklyOnlyQuota(t *testing.T) {
 	}
 }
 
+func TestLegacyQuotaAndModelAuthorization(t *testing.T) {
+	env := map[string]string{
+		"USAGE_FILE": filepath.Join(t.TempDir(), "usage.json"), "GATEWAY_KEYS": benchKey,
+		"GPT_MODELS": "gpt-test", "CODEX_ACCOUNT_ID": "workspace", "OPENAI_API_KEY": "never-use",
+	}
+	var denied atomic.Bool
+	g, err := NewWithCodex(func(k string) string { return env[k] }, func(context.Context) (string, error) {
+		if denied.Load() {
+			return "", context.Canceled
+		}
+		return "renewed", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		calls.Add(1)
+		if r.URL.Host != "chatgpt.com" || r.Header.Get("ChatGPT-Account-ID") != "workspace" || r.Header.Get("Authorization") != "Bearer renewed" {
+			t.Error("wrong subscription authorization")
+		}
+		if r.URL.Path == "/backend-api/wham/usage" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"account_id":"workspace","rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800}}}`))}
+		}
+		if r.URL.Path != "/backend-api/codex/responses" || r.GetBody != nil {
+			t.Error("subscription POST changed destination or became replayable")
+		}
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader("upstream-private"))}
+	})
+	if q := g.quotas(t.Context())["gpt"]; q.Status != "ok" || q.Windows[0].Name != "weekly" || *q.Windows[0].Used != 0 {
+		t.Fatal("missing weekly-only quota")
+	}
+	if len(codexQuotaForAccount([]byte(`{"account_id":"other","rate_limit":{"primary_window":{"used_percent":10}}}`), "workspace")) != 0 {
+		t.Fatal("accepted a different workspace's quota")
+	}
+	const body = `{"model":"gpt-test","stream":true}`
+	if w := callGateway(g, "/v1/responses", benchKey, body); w.Code != 401 || strings.Contains(w.Body.String(), "private") {
+		t.Fatal("unexpected upstream rejection")
+	}
+	denied.Store(true)
+	if w := callGateway(g, "/v1/responses", benchKey, body); w.Code != 503 || g.quotas(t.Context())["gpt"].Status != "unavailable" ||
+		calls.Load() != 2 || g.stats.days[today()]["gpt"].Calls != 1 {
+		t.Fatal("renewal failure retried, fell back to API billing, or changed usage")
+	}
+}
+
 func TestCodexFailureAccounting(t *testing.T) {
 	g := benchGateway(t, "")
 	env := map[string]string{"GPT_MODELS": "one", "CODEX_ACCESS_TOKEN": "test", "OPENAI_API_KEY": "unused"}
-	g.models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
 	const failed = "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		var obj map[string]any
@@ -228,7 +274,7 @@ func TestCodexFailureAccounting(t *testing.T) {
 func TestResponsesAPIRequestsAreStateless(t *testing.T) {
 	env := map[string]string{"GPT_MODELS": "one", "OPENAI_API_KEY": "fixture-api"}
 	g := benchGateway(t, "")
-	g.models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
 	calls := 0
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		calls++

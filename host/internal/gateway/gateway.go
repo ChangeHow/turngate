@@ -7,11 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ChangeHow/turngate/host/internal/accounts"
 	"github.com/ChangeHow/turngate/host/internal/devicekey"
 	"github.com/klauspost/compress/zstd"
 )
@@ -21,8 +26,20 @@ const maxBody = 32 << 20
 // Keep the inventory acceptable to the Connector before publishing any route.
 var modelID = regexp.MustCompile(`^[\w./:-]{1,128}$`)
 
+// A request keeps one routing generation. The two listeners, device checks,
+// HTTP client, diagnostics and ledger live across account changes.
+type routing struct {
+	models    []route
+	discovery *modelDiscovery
+	profile   accounts.Profile
+	legacy    *accounts.LegacySource
+}
+
 type gateway struct {
-	models  []route
+	active  atomic.Pointer[routing]
+	reload  sync.Mutex
+	reloads atomic.Uint64
+	env     func(string) string
 	keys    []string
 	devices devicekey.Dir
 	events  events
@@ -101,9 +118,20 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method == "GET" {
 		switch path {
 		case "/v1/models":
+			attempt := g.reloads.Load()
+			r := g.active.Load()
+			list := modelList{Data: r.models}
+			if r.discovery != nil {
+				if req.TLS == nil && req.URL.Query().Get("configured") == "1" {
+					// Only the loopback CLI needs the activation receipt.
+					list.Revision, list.Reloads, list.PID = &r.profile.Revision, attempt, os.Getpid()
+				} else {
+					list = g.discover(req.Context(), r)
+				}
+			}
 			g.events.add("models", "", 200, time.Since(start))
 			w.Header().Set("Accept-Encoding", "zstd, gzip")
-			jsonOut(w, map[string]any{"data": g.models})
+			jsonOut(w, list)
 		case "/v1/quota":
 			g.writeQuotas(w, g.quotas(req.Context()), start)
 		case "/v1/usage":
@@ -131,11 +159,25 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	var model string
 	json.Unmarshal(obj["model"], &model)
-	for _, r := range g.models {
+	for _, r := range g.active.Load().snapshot().Data {
 		if path != "/v1"+r.Path || model != r.ID {
 			continue
 		}
+		// Identify the matched route even for a rejected request. Connector
+		// can attribute timings without inspecting an opaque model payload.
+		w.Header().Set("Turngate-Model", r.ID)
+		if r.Vendor == "gpt" {
+			var tier string
+			if json.Unmarshal(obj["service_tier"], &tier) == nil && (tier == "priority" || tier == "ultrafast") {
+				w.Header().Set("Turngate-Service-Tier", tier)
+			}
+		}
 		upstream, err := r.adapter.request(req.Context(), obj, b)
+		if errors.Is(err, errAuthorization) {
+			g.events.add("upstream_auth_unavailable", r.Vendor, 503, time.Since(start))
+			http.Error(w, "upstream authorization unavailable", 503)
+			return
+		}
 		if err != nil {
 			g.events.add("invalid_plan", r.Vendor, 400, time.Since(start))
 			http.Error(w, "invalid plan request", 400)
@@ -200,6 +242,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // New constructs one routing table and ledger for both ingress paths.
 func New(env func(string) string) (*gateway, error) {
+	return NewWithCodex(env, nil)
+}
+
+// NewWithCodex binds a single renewable grant to the subscription routes.
+func NewWithCodex(env func(string) string, source codexToken) (*gateway, error) {
 	devices := devicekey.Dir(env("GATEWAY_KEY_DIR"))
 	var keys []string
 	if devices != "" {
@@ -222,18 +269,49 @@ func New(env func(string) string) (*gateway, error) {
 		}
 		access[k] = true
 	}
+	g := &gateway{keys: keys, devices: devices, env: env,
+		client: &http.Client{Timeout: 15 * time.Minute, CheckRedirect: noRedirect}}
+	if env("GATEWAY_KEYCHAIN_SERVICE") != "" {
+		if err := g.Reload(); err != nil {
+			return nil, err
+		}
+	} else {
+		models, err := g.configure(env, source)
+		if err != nil {
+			return nil, err
+		}
+		g.active.Store(&routing{models: models})
+	}
+	stats, err := openLedger(env("USAGE_FILE"))
+	if err != nil {
+		return nil, errors.New("usage file unavailable")
+	}
+	g.stats = stats
+	return g, nil
+}
+
+func (g *gateway) configure(env func(string) string, source codexToken) ([]route, error) {
 	switch env("GLM_PLAN") {
 	case "", "coding", "api":
 	default:
 		return nil, errors.New("GLM_PLAN must be coding or api")
 	}
-	models := catalog(env, providers)
+	registry := providers
+	if source != nil {
+		registry = maps.Clone(providers)
+		registry["gpt"] = func(env func(string) string) plan { return openAIPlan(env, source) }
+	}
+	models := catalog(env, registry)
 	if len(models) == 0 {
 		return nil, errors.New("configure model IDs and credentials")
 	}
 	seen := map[string]bool{}
+	access := map[string]bool{env("RELAY_KEY"): true}
+	for _, k := range g.keys {
+		access[k] = true
+	}
 	for _, r := range models {
-		if access[r.adapter.credential] || (devices != "" && devicekey.Reserved(r.adapter.credential)) {
+		if r.adapter.credential != "" && (access[r.adapter.credential] || g.devices != "" && devicekey.Reserved(r.adapter.credential)) {
 			return nil, errors.New("vendor credentials must differ from relay and gateway keys")
 		}
 		if !modelID.MatchString(r.ID) {
@@ -244,12 +322,7 @@ func New(env func(string) string) (*gateway, error) {
 		}
 		seen[r.ID] = true
 	}
-	stats, err := openLedger(env("USAGE_FILE"))
-	if err != nil {
-		return nil, errors.New("usage file unavailable")
-	}
-	return &gateway{models: models, keys: keys, devices: devices, stats: stats,
-		client: &http.Client{Timeout: 15 * time.Minute, CheckRedirect: noRedirect}}, nil
+	return models, nil
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/ChangeHow/turngate/host/internal/accounts"
 	"github.com/ChangeHow/turngate/host/internal/diagnostics"
 	"github.com/ChangeHow/turngate/host/internal/gateway"
 	"github.com/ChangeHow/turngate/host/internal/server"
@@ -34,20 +33,14 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	env := os.Getenv
-	if service := env("GATEWAY_KEYCHAIN_SERVICE"); service != "" {
-		profile, err := accounts.Read(service, accounts.Active)
-		if err != nil || profile == (accounts.Profile{}) {
-			diagnostics.Log.Fatal("managed provider credentials unavailable")
-		}
-		env = profile.Env(env)
-	}
-	h, err := gateway.New(env)
+	h, err := gateway.New(os.Getenv)
 	if err != nil {
 		diagnostics.Log.Fatal(err)
 	}
 	flush := h.StartDiagnostics()
-	err = server.Run(ctx, env, h)
+	stopReload := h.WatchAccounts()
+	err = server.Run(ctx, os.Getenv, h)
+	stopReload()
 	flush()
 	if err != nil {
 		diagnostics.Log.Fatal(err)

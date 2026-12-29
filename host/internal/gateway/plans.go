@@ -5,19 +5,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
+
+type codexToken func(context.Context) (string, error)
+
+var errAuthorization = errors.New("upstream authorization unavailable")
 
 // A plan owns the wire differences for one upstream. The gateway alone
 // dispatches requests and commits observations to the ledger.
 type plan struct {
 	protocol             string
 	endpoint, credential string
-	headers              func(*http.Request)
+	authorize            func(*http.Request) error
 	prepare              func(map[string]json.RawMessage, bool) error
 	allowance            readQuota
 	observe              observeUsage
@@ -42,6 +46,9 @@ func VerifyLogin(vendor string, env func(string) string) error {
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
 	if p.allowance != nil {
 		if len(p.allowance(context.Background(), client)) == 0 {
+			if vendor == "gpt" {
+				return errors.New("未能核验该工作区的 Codex 订阅额度，请检查账号、套餐和网络。未切换到按量 API")
+			}
 			return errors.New("无法读取该账号的额度，请检查凭据、套餐和网络")
 		}
 		return nil
@@ -49,49 +56,45 @@ func VerifyLogin(vendor string, env func(string) string) error {
 	if vendor != "gpt" || p.credential == "" {
 		return errors.New("missing provider credentials")
 	}
-	req, err := http.NewRequest(http.MethodGet, "https://api.openai.com/v1/models", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+p.credential)
-	res, err := client.Do(req)
-	if err != nil {
-		return errors.New("无法连接 OpenAI，请检查网络")
-	}
-	defer res.Body.Close()
-	var models struct{ Data []struct{ ID string } }
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&models) != nil {
+	ids := modelIDs(context.Background(), client, vendor, p)
+	if ids == nil {
 		return errors.New("无法读取 OpenAI 模型列表，请检查 API Key 和读取模型的权限")
 	}
-	allowed := map[string]bool{}
-	for _, m := range models.Data {
-		allowed[m.ID] = true
-	}
 	for _, id := range strings.Split(env("GPT_MODELS"), ",") {
-		if !allowed[id] {
+		if !slices.Contains(ids, id) {
 			return errors.New("所选模型未出现在此 OpenAI 账号的模型列表中")
 		}
 	}
 	return nil
 }
 
+func CodexModels(env func(string) string) string {
+	p := openAI(env)
+	if p.authorize == nil {
+		return ""
+	}
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
+	return strings.Join(modelIDs(context.Background(), client, "gpt", p), ",")
+}
+
 type route struct {
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Vendor  string `json:"vendor"`
-	adapter plan
+	ID         string `json:"id"`
+	Path       string `json:"path"`
+	Vendor     string `json:"vendor"`
+	InputLimit int    `json:"inputLimit,omitempty"`
+	adapter    plan
 }
 
 func catalog(env func(string) string, registry map[string]providerFactory) []route {
 	var out []route
 	for name, factory := range registry {
 		p := factory(env)
-		if p.credential == "" {
+		if p.credential == "" && p.authorize == nil {
 			continue
 		}
 		for _, id := range strings.Split(env(strings.ToUpper(name)+"_MODELS"), ",") {
 			if id = strings.TrimSpace(id); id != "" {
-				out = append(out, route{id, p.protocol, name, p})
+				out = append(out, route{ID: id, Path: p.protocol, Vendor: name, adapter: p})
 			}
 		}
 	}
@@ -117,20 +120,28 @@ func (p plan) request(ctx context.Context, obj map[string]json.RawMessage, raw [
 	}
 	// Do not allow the transport to reconstruct a submitted model POST.
 	req.GetBody = nil
-	req.Header.Set("Authorization", "Bearer "+p.credential)
+	if p.authorize != nil {
+		if err := p.authorize(req); err != nil {
+			return nil, errAuthorization
+		}
+	} else {
+		req.Header.Set("Authorization", "Bearer "+p.credential)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if streaming {
 		req.Header.Set("Accept", "text/event-stream")
-	}
-	if p.headers != nil {
-		p.headers(req)
 	}
 	return req, nil
 }
 
 func openAI(env func(string) string) plan {
+	return openAIPlan(env, nil)
+}
+
+func openAIPlan(env func(string) string, source codexToken) plan {
 	p := plan{protocol: "/responses", endpoint: "https://api.openai.com/v1/responses", credential: env("OPENAI_API_KEY")}
 	token := env("CODEX_ACCESS_TOKEN")
+	subscription := token != "" || source != nil
 	p.prepare = func(obj map[string]json.RawMessage, stream bool) error {
 		// Responses otherwise saves application state by default. Background
 		// jobs and hosted conversations persist data independently of store.
@@ -138,7 +149,7 @@ func openAI(env func(string) string) plan {
 			return errors.New("only stateless foreground responses are supported")
 		}
 		obj["store"] = json.RawMessage("false")
-		if token == "" {
+		if !subscription {
 			return nil
 		}
 		if !stream {
@@ -150,20 +161,32 @@ func openAI(env func(string) string) plan {
 		delete(obj, "max_output_tokens")
 		return nil
 	}
-	if token == "" {
+	if !subscription {
 		return p
 	}
 	p.endpoint = "https://chatgpt.com/backend-api/codex/responses"
 	p.credential = token
 	account := env("CODEX_ACCOUNT_ID")
-	p.headers = func(req *http.Request) {
+	p.authorize = func(req *http.Request) error {
+		bearer := token
+		if source != nil {
+			var err error
+			bearer, err = source(req.Context())
+			if err != nil || bearer == "" {
+				return errAuthorization
+			}
+		}
+		req.Header.Set("Authorization", "Bearer "+bearer)
 		if account != "" {
 			req.Header.Set("ChatGPT-Account-ID", account)
 		}
 		req.Header.Set("originator", "turngate")
 		req.Header.Set("User-Agent", "turngate/0.1")
+		return nil
 	}
-	p.allowance = quotaReader("https://chatgpt.com/backend-api/wham/usage", "Bearer "+token, p.headers, codexQuota)
+	p.allowance = quotaReader("https://chatgpt.com/backend-api/wham/usage", "", p.authorize, func(b []byte) []window {
+		return codexQuotaForAccount(b, account)
+	})
 	return p
 }
 

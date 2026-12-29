@@ -9,31 +9,30 @@
 </head>
 <body>
   <main>
-    <header><span class="logo" aria-hidden="true"></span><h1>Turngate</h1></header>
-    <p id="message" role="status">正在读取模型…</p>
-    <div id="summary" hidden>
+    <header>
+      <span class="logo" aria-hidden="true"></span><h1>Turngate</h1>
+      <button id="export" type="button" title="导出最近 72 小时的运行日志">导出日志</button>
+    </header>
+    <small id="export-status" role="status"></small>
+    <div id="summary">
       <section aria-labelledby="activity-title">
         <div class="line"><div class="section-title"><h2 id="activity-title">每日调用</h2></div><small id="activity-total"></small></div>
         <div id="calendar"></div>
       </section>
-      <section aria-labelledby="usage-title">
-        <div class="line"><div class="section-title"><h2 id="usage-title">Usage</h2></div><small id="plan"></small></div>
-        <div id="usage"></div>
+      <section aria-labelledby="quota-title">
+        <div class="line"><div class="section-title"><h2 id="quota-title">厂商额度</h2></div></div>
+        <div id="quotas" class="limits">正在读取…</div>
+      </section>
+      <section aria-labelledby="today-title">
+        <div class="line"><div class="section-title"><h2 id="today-title">今日统计</h2></div><small id="plan"></small></div>
+        <div id="today">正在读取…</div>
       </section>
     </div>
-    <div class="line model-heading"><div class="section-title"><h2>可用模型 <small id="count"></small></h2><div id="actions"></div></div><div id="bulk" hidden></div></div>
-    <div id="models" hidden>
-      <div id="list"></div>
-    </div>
-    <details id="feedback">
-      <summary>诊断与反馈</summary>
-      <p>只汇总本机插件运行期间的事件。请检查内容，在 GitHub 粘贴报告并补充复现步骤。Issue 公开可见。</p>
-      <textarea id="report" aria-label="诊断报告" rows="7" wrap="off" readonly></textarea>
-      <footer>
-        <button id="issue" type="button" disabled>复制并打开 Issue</button>
-        <small id="feedback-status" role="status"></small>
-      </footer>
-    </details>
+    <section id="models" aria-labelledby="models-title">
+      <div class="line model-heading"><div class="section-title"><h2 id="models-title">可用模型 <small id="count"></small></h2><div id="actions"></div></div><div id="bulk" hidden></div></div>
+      <p id="message" role="status">正在读取模型…</p>
+      <div id="list" hidden></div>
+    </section>
   </main>
   <script type="module" src="./app.js"></script>
 </body>

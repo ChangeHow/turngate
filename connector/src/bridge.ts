@@ -4,15 +4,15 @@ import { chmod, mkdtemp, readFile, readdir, rename, rmdir, unlink, writeFile } f
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { object } from './gateway.js';
-import { Diagnostics } from './diagnostics.js';
 import type { Close, PagePath, PageResponses, QuotaResult } from './contracts.js';
 
-type Command = '/quota' | PagePath;
-type Result = QuotaResult | PageResponses[PagePath] | ReturnType<Diagnostics['snapshot']>;
+type Command = '/quota' | Exclude<PagePath, '/export'>;
+type Result = QuotaResult | PageResponses[Exclude<PagePath, '/export'>];
 type Handle = (body: unknown, path: Command) => Promise<Result>;
-const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/overview', '/activity', '/diagnostics'];
+const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/quotas', '/today', '/activity'];
 
-export function server(authorize: (req: IncomingMessage) => boolean, handle: Handle): Server {
+export function server(authorize: (req: IncomingMessage) => boolean, handle: Handle,
+  exportLogs?: () => Promise<PageResponses['/export']>): Server {
   return createServer(async (req, res) => {
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -22,7 +22,8 @@ export function server(authorize: (req: IncomingMessage) => boolean, handle: Han
       if (!authorize(req)) return send(401, {});
       if (req.url === '/health' && req.method === 'GET') return send(200, { ok: true });
       const path = commands.find(command => command === req.url);
-      if (req.method !== 'POST' || !path) return send(404, {});
+      const exporting = req.url === '/export' && exportLogs;
+      if (req.method !== 'POST' || (!path && !exporting)) return send(404, {});
       let text = '';
       req.setEncoding('utf8');
       for await (const chunk of req) {
@@ -30,7 +31,7 @@ export function server(authorize: (req: IncomingMessage) => boolean, handle: Han
         if (text.length > 65536) return send(413, {});
       }
       const body: unknown = JSON.parse(text);
-      send(200, await handle(body, path));
+      send(200, path ? await handle(body, path) : await exportLogs!());
     } catch {
       send(503, { ok: false, error: { message: 'Turngate connector unavailable. Check Plugin options.' } });
     }
@@ -76,21 +77,15 @@ export async function call(dir: string, body: unknown, path: Command = '/quota')
     if (typeof socket !== 'string') throw Error('Connector unavailable');
     return query(socket, body, path);
   }
-  if (path === '/diagnostics') {
-    // The workspace that made the failed call may not be the newest one.
-    const totals = new Diagnostics();
-    let instances = 0;
-    for (const result of await Promise.allSettled(entries.map(read))) {
-      if (result.status !== 'fulfilled' || !result.value || typeof result.value !== 'object' || !('counters' in result.value)
-        || !Array.isArray(result.value.counters)) continue;
-      instances++;
-      for (const row of result.value.counters.slice(0, 64)) totals.merge(row);
-    }
-    return totals.report(instances);
-  }
-  for (const file of entries) {
+  for (const [index, file] of entries.entries()) {
     try {
-      return await read(file);
+      const result = await read(file);
+      if (path === '/refresh') {
+        // The visible picker may belong to an older workspace. Each plugin
+        // reads its own authenticated catalog without delaying the panel.
+        for (const other of entries.slice(index + 1)) void read(other).catch(() => {});
+      }
+      return result;
     } catch (error) {
       // Only a closed or orphaned listener permits trying another location.
       const code = object(error)?.code;
@@ -102,7 +97,7 @@ export async function call(dir: string, body: unknown, path: Command = '/quota')
 
 function query(socket: string, body: unknown, path: Command): Promise<Result> {
   return new Promise((resolve, reject) => {
-    const signal = AbortSignal.timeout(path === '/diagnostics' ? 1500 : 12000);
+    const signal = AbortSignal.timeout(12000);
     const req = request({ socketPath: socket, method: 'POST', path, signal }, async res => {
       try {
         let text = '';

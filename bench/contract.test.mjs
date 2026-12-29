@@ -6,7 +6,7 @@ import { connect, createServer } from 'node:net';
 import { test } from 'node:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { getJSON } from '../connector/dist/gateway.js';
-import { catalog, forClient } from '../connector/dist/compat/catalog.js';
+import { catalog } from '../connector/dist/compat/catalog.js';
 import { openCode } from '../connector/dist/compat/opencode.js';
 import { openTransport } from '../connector/dist/transport.js';
 import { readUsage } from '../connector/dist/usage.js';
@@ -137,15 +137,93 @@ test('only TLS records traverse the Relay data socket, including with gzip disab
   }
 });
 
+test('managed inventory expands a saved Luna profile and routes every advertised protocol', async t => {
+  const c = await cluster({ managed: true });
+  t.after(c.close);
+  const configured = await json(c.local, '/v1/models?configured=1', c.key);
+  assert.deepEqual(configured.data.filter(m => m.vendor === 'gpt').map(m => m.id), ['gpt-5.6-luna']);
+  const list = await json(c.baseURL, '/models', c.key);
+  assert.equal(list.stale, undefined);
+  assert.equal(list.data.find(m => m.id === 'gpt-6.2-astra').inputLimit, 272000);
+  assert.equal(list.data.find(m => m.id === 'gpt-6.1-sol').inputLimit, 500000);
+  const provider = openCode(catalog(list.data), c.baseURL);
+  assert.deepEqual(provider.models.map(m => m.id), [
+    'gpt-5.6-luna', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.1-terra',
+    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'glm-5.3', 'glm-5.3-flash', 'glm-5.4', 'deepseek-flash', 'deepseek-v4-pro',
+  ]);
+  for (const model of provider.models) {
+    const responses = model.package.endsWith('/responses');
+    const speed = model.id === 'gpt-6.2-astra' ? { service_tier: 'ultrafast' } : {};
+    const res = await post(c, body({ model: model.id, ...speed }), responses ? '/responses' : chat);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('turngate-model'), null);
+    assert.equal(res.headers.get('turngate-service-tier'), null);
+    assert.match(await res.text(), responses ? /response.completed/ : /data: \[DONE\]/);
+  }
+  assert.equal((await post(c, body({ model: 'gpt-internal' }), '/responses')).status, 404);
+  assert.equal((await post(c, body({ model: 'gpt-6.2-astra-fast' }), '/responses')).status, 404);
+  assert.equal((await stats(c)).requests, 14);
+});
+
+test('a managed provider reload preserves a live tool stream, discovered routes, pairing and accounting', async t => {
+  const c = await cluster({ managed: 'reload', paired: true });
+  t.after(c.close);
+  const localKey = c.manage('keys', 'issue-local', 'Receipt');
+  const receipt = () => json(c.local, '/v1/models?configured=1', localKey);
+  const before = await receipt();
+  assert.ok(before.pid > 0);
+  const initial = await json(c.baseURL, '/models', c.key);
+  assert.deepEqual(initial.data.map(m => m.id), ['deepseek-flash', 'deepseek-v4-pro']);
+  assert.equal(initial.pid, undefined);
+  assert.equal(initial.revision, undefined);
+  assert.equal(initial.reloads, undefined);
+  const request = body({ model: 'deepseek-v4-pro', _fixture: 'tool', tools: [{ name: 'read' }] });
+  const stream = await post(c, request);
+  assert.equal(stream.status, 200);
+  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+  assert.match((await reader.read()).value, /tool_calls/);
+  assert.equal((await fetch(c.upstream + '/stage-providers', { method: 'POST' })).status, 204);
+  assert.equal((await post(c, body({ model: 'glm-5.4' }))).status, 404);
+  c.reloadAccounts();
+  const afterReload = await eventually(async () => {
+    const next = await receipt();
+    return next.revision === 'b'.repeat(32) && next.reloads > before.reloads && next;
+  }, 'reload receipt');
+  assert.equal(afterReload.pid, before.pid);
+  for (const model of ['glm-5.4', 'deepseek-v4-pro']) {
+    const res = await post(c, body({ model }));
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /data: \[DONE\]/);
+  }
+  const after = await json(c.baseURL, '/models', c.key);
+  assert.equal(after.data.length, 14);
+  assert.equal(after.revision, undefined);
+  assert.equal((await json(c.baseURL, '/quota', c.key)).gpt.status, 'ok');
+  assert.equal((await fetch(c.upstream + '/release-tool', { method: 'POST' })).status, 204);
+  let rest = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest += value;
+  }
+  assert.match(rest, /data: \[DONE\]/);
+  const { days } = await usage(c);
+  assert.equal(total(days, 'deepseek').Measured, 2);
+  assert.equal(total(days, 'deepseek').Interrupted, 0);
+  assert.equal(total(days, 'glm').Measured, 1);
+  assert.equal((await stats(c)).requests, 3);
+});
+
 test('plugin discovery, native streams, partial quota and shared persisted accounting', async t => {
   const c = await cluster();
   t.after(c.close);
   const signal = AbortSignal.timeout(15000);
   const models = await getJSON('/models', c.key, signal, fetch, c.baseURL);
   const published = catalog(models.data.data, c.key);
-  const providers = forClient(published, openCode(c.baseURL));
-  assert.deepEqual(providers.map(p => p.models[0].modelID), ['fixture-gpt', 'fixture-glm', 'fixture-deepseek']);
-  assert.ok(providers.every(p => p.info.settings.baseURL === c.baseURL));
+  const provider = openCode(published, c.baseURL);
+  assert.equal(provider.info.id, 'turngate');
+  assert.deepEqual(provider.models.map(m => m.modelID), ['fixture-gpt', 'fixture-glm', 'fixture-deepseek']);
+  assert.equal(provider.info.settings.baseURL, c.baseURL);
   const gpt = body({ model: 'fixture-gpt', input: 'test' });
   const glm = body({ model: 'fixture-glm' });
   const data = body({ messages: [{ role: 'user', content: 'data'.repeat(10000) }] });

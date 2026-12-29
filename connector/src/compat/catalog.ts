@@ -7,7 +7,7 @@ type Protocol = (typeof paths)[Vendor];
 export interface CatalogProvider {
   readonly vendor: Vendor;
   readonly path: Protocol;
-  readonly models: readonly { id: string; fallbackEfforts: readonly string[] }[];
+  readonly models: readonly { id: string; inputLimit?: number; fallbackEfforts: readonly string[] }[];
 }
 
 // Only expose verified model-specific defaults to clients without a native template.
@@ -33,7 +33,11 @@ export function catalog(data: unknown, deviceKey?: string): CatalogProvider[] {
         throw Error('Invalid model ID');
       }
       seen.add(id);
-      models.push({ id, fallbackEfforts: fallbackEfforts(vendor, id) });
+      const input = route.inputLimit;
+      models.push({
+        id, fallbackEfforts: fallbackEfforts(vendor, id),
+        ...(vendor === 'gpt' && typeof input === 'number' && Number.isSafeInteger(input) && input > 0 ? { inputLimit: input } : {}),
+      });
     }
     if (models.length) providers.push({ vendor, path, models });
   }

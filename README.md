@@ -1,6 +1,6 @@
 # Turngate 个人模型网关
 
-Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。Connector 注册原生模型，侧栏展示 53 周调用热力图、套餐额度和今日统计。展开工作状态中的「用量」即可查看各家额度和余额。
+Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。当前源码将 Host 可路由的原生模型合并到 **Turngate** 一组。侧栏的 53 周调用热力图、厂商额度、今日统计和模型列表可分别刷新。展开工作状态中的「用量」即可查看各家额度和余额。
 
 ```text
 同机：OpenCode → Connector → 127.0.0.1:9173 → Host → 厂商
@@ -19,10 +19,12 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 
 # 在 OpenChamber 安装
 
-已部署 Host 的用户，在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址：
+Connector `0.2.2` 将所有模型合并至 Turngate，支持独立刷新和日志导出。从旧版升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
+
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.2` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.1
+https://github.com/ChangeHow/turngate.git#v0.2.2
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
@@ -32,7 +34,9 @@ https://github.com/ChangeHow/turngate.git#v0.2.1
 
 保存后自动加载可用模型，设备无需安装证书或登录厂商。管理设备、查看[用量和诊断](deploy/README.md#host-用量与诊断)都可在 Host 本机完成。详见[连接配置](connector/README.md#使用方式)。
 
-在已配置[本机管理命令](deploy/README.md#本机管理命令)的 macOS Host 上，运行 `turngate auth login` 添加厂商，再用 `turngate devices add "Work MBP"` 领取设备 Key。遇到问题时，打开 Turngate 侧栏底部的「诊断与反馈」，检查报告后自行提交 Issue。
+在已配置[本机管理命令](deploy/README.md#本机管理命令)的 macOS Host 上，运行 `turngate auth login` 添加厂商，再用 `turngate devices add "Work MBP"` 领取设备 Key。新版托管 Host 选择「立即启用」即可热加载，已在生成的请求继续运行。旧试用入口首次迁移需重启一次。GPT 可选 **Codex Legacy** 订阅或 **OpenAI API Key** 按量计费。通过 SSH 使用订阅时，可直接运行 `turngate auth login gpt --headless`，在手机或另一台电脑上[完成设备码授权](deploy/README.md#gpt-登录)。
+
+排查问题时，点新版 Turngate 侧栏右上角的[导出日志](connector/README.md#导出日志)，在运行 OpenChamber 的主机上获取近 72 小时的 `.log` 文件。
 
 该 tag 的根目录是预构建扩展，支持 macOS 和 Linux 的 ARM64、x86-64。默认分支是三端源码。仓库和安装包不提供账号或共享网关。
 
@@ -52,7 +56,7 @@ make check
 # 本机接入
 
 1. 在 Host 设置 `GATEWAY_KEY_DIR`，指向权限为 `0700` 的独立目录，用 `./bin/turngate-host keys issue-local "设备名称"` [签发同机密钥](deploy/README.md#设备)。也支持原有的 `GATEWAY_KEYS` 静态列表，两者互斥。设备、厂商和 Relay 的密钥必须各自独立。
-2. 从下表选择至少一套凭据和对应的模型 ID。模型列表按英文逗号分隔，ID 需在全部套餐中唯一。使用账号实际可用的模型名，Host 不主动枚举厂商目录。
+2. 直接用环境变量启动时，从下表选择至少一套凭据和对应的模型 ID。`*_MODELS` 是明确的白名单，按英文逗号分隔，ID 需在全部套餐中唯一。通过 `turngate auth` 管理的账号使用[托管模型目录](deploy/README.md#托管模型目录)。
 3. 将 `USAGE_FILE` 指向独立、私有、持久且可写的绝对路径，运行 `./bin/turngate-host`。默认监听 `127.0.0.1:9173`。未设置 `RELAY_HOST` 时只提供本机 API。
 4. 在 OpenChamber 安装 [Connector](connector/README.md)，将 **Gateway domain** 设为 `local`，在 **API Key** 填同机密钥。多台设备接入见[部署、证书与配对](deploy/README.md)。
 
@@ -63,7 +67,7 @@ make check
 | 智谱国内站 | `GLM_API_KEY` | `GLM_MODELS` | Chat Completions，默认 `GLM_PLAN=coding`；`api` 切换按量端点，无套餐额度 |
 | DeepSeek | `DEEPSEEK_API_KEY` | `DEEPSEEK_MODELS` | Chat Completions，查询账户货币余额 |
 
-Codex 访问令牌过期后需要在 Host 更新并重启。当前没有自动刷新、账号轮换或自动切换到按量计费的行为。不要把密钥写入仓库、启动命令、日志或聊天。
+上表的 `CODEX_ACCESS_TOKEN` 是静态凭据，过期后需更新并重启 Host。通过 `turngate auth login` 登录的 Codex Legacy 由 Host 自动续期。订阅授权失败时不会自动改用按量 API。不要把密钥写入仓库、启动命令、日志或聊天。
 
 接入真实订阅前先核对厂商允许的客户端和使用方式。智谱将 OpenCode 列为支持工具，同时限制套餐的使用范围。腾讯云对个人中继的答复只涉及 VPS 用途，不能替代厂商对自建网关的许可。Codex 的订阅端点和额度接口也尚未通过真实账号验证。详见[套餐使用边界](DESIGN.md#套餐使用边界)。
 

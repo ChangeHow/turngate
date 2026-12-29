@@ -19,18 +19,18 @@ Connector ── TCP 数据端 ─────────→ Relay ←── TL
 
 设备密钥由 OpenChamber 的 secret option 交付给插件。原生适配器只收到临时环境变量名，变量里的随机令牌只可在该插件实例的回环端口提交模型请求。上送时 Connector 将它替换为设备密钥。这样可以避开会写入 OpenCode 数据库的原生 key 连接和会在 Provider API 中回显的明文设置。插件卸载后令牌和监听一起失效。
 
-每个工作区独立注册套接字，关闭工作区只移除自身登记。读取模型、用量和编辑偏好时，Service 优先访问最近的登记，仅在文件或监听已消失时尝试其他工作区。IPC 登记中只有套接字路径，权限 `0600`。同一设备上的模型别名、上下文上限和隐藏设置保存在私有 `models.json`，原子替换后由各工作区监听并重新加载。同一用户下的受信任宿主进程及其插件属于本机信任范围。
+每个工作区独立注册套接字，关闭工作区只移除自身登记。读取模型、用量和编辑偏好时，Service 优先访问最近的登记，仅在文件或监听已消失时尝试其他工作区。手动刷新模型时，其余工作区也会在后台用各自的凭据更新目录。IPC 登记中只有套接字路径，权限 `0600`。同一设备上的模型别名、上下文上限和隐藏设置保存在私有 `models.json`，原子替换后由各工作区监听并重新加载。同一用户下的受信任宿主进程及其插件属于本机信任范围。
 
-侧栏、热力图和原生 Usage 共享同一插件实例内进行中的读取，完成后即释放。热力图只请求账本，原生 Usage 只请求额度。套餐和余额由厂商查询提供，和本地计量分开降级。隐藏模型只影响选择器，历史调用仍计入总数。
+侧栏的每日调用、今日统计、厂商额度和模型列表分别加载和刷新。热力图和今日统计只请求账本，厂商额度和原生 Usage 只请求额度。同一插件实例共享进行中的同类读取，完成后即释放。额度超时不阻塞账本，空账本仍显示 53 周热力图。隐藏模型只影响选择器，历史调用仍计入总数。
 
-[诊断](connector/src/diagnostics.ts)在每个插件实例的内存中按固定类别和 HTTP 状态聚合。展开侧栏报告时，Service 从本机各工作区读取计数，复核字段后合并。用户检查并复制报告后自行粘贴到 GitHub，扩展只打开空白 Issue 表单。
+[运行日志](connector/src/diagnostics.ts)由本机插件实例和 Service 共享，保存在扩展私有目录的 `runtime.sqlite`。按分钟、随机实例 ID、操作、结果、HTTP 状态和脱敏后的模型标识汇总次数与延迟，启动、运行和导出时清理超过 72 小时的记录。模型列表只保留识别出的标准 ID 和可见性，其他名称用 `custom` 代替。模型请求只根据 Host 命中的路由与本机目录关联，无需检查请求正文。日志存储失败不阻断模型调用。用户点击导出时，Service 将汇总写到主机下载目录的私有文件，页面只接收路径。
 
 ### 客户端兼容层
 
-Host 保持一份 `{id, vendor, path}` 目录，客户端差异集中在 Connector 的 [compat/](connector/src/compat/)：
+Host 发布基础路由 `{id, vendor, path}`，已知 Codex 常规输入上限时附带 `inputLimit`。客户端差异集中在 Connector 的 [compat/](connector/src/compat/)：
 
 1. [catalog()](connector/src/compat/catalog.ts) 校验厂商和协议的组合、模型 ID、重复项及配对密钥泄漏，按厂商分组。`forClient()` 根据 `ClientAdapter` 声明的原生协议筛选分组。缺少对应协议时跳过该组，不转换模型请求。
-2. [openCode()](connector/src/compat/opencode.ts) 为各组生成 OpenCode Provider、原生适配器设置、模型能力和推理档位。[registerProviders()](connector/src/plugin/models.ts) 最后应用本机显示名称、上下文上限和隐藏设置，绑定临时认证。OpenChamber 和 CLI 连接同一 Server 时复用这套注册。
+2. [openCode()](connector/src/compat/opencode.ts) 将所有可路由模型合并到 `turngate`，共用一个 Provider、认证和重试钩子。模型各自的 `package` 指定 Responses 或 Chat Completions 适配器。GPT 速度选项与基础模型共享上游 `modelID`，各自使用独立的选择器 `id`。仅在内置模板的 ID、路由和速度参数一致时注册 Fast 或 Ultrafast，显式路由优先。[registerProvider()](connector/src/plugin/models.ts) 按选择器 ID 应用本机显示名称、上下文上限和隐藏设置，绑定临时认证。OpenChamber 和 CLI 连接同一 Server 时复用这套注册。
 3. OpenCode 2.6.4 先运行外部插件，再合并用户配置。首次注册可从未启用的内置模板读取能力。收到 `model.updated` 后，插件从已合并的活动目录中提取同厂商、同模型 ID 的推理选项。只比较允许的字段，忽略 Turngate 自身发布的模型，避免重载循环。档位缓存只在当前插件实例的内存中保留。
 
 后续接入新客户端时，在 `compat/` 内为它支持的协议实现配置生成，客户端入口负责加载和认证。目前只有 OpenCode 适配器，Host 和 Relay 不按客户端分支。具体字段和回退规则见 [Connector 使用说明](connector/README.md#模型族与推理档位)。
@@ -53,7 +53,13 @@ Host 在认证过的模型发现响应中声明支持的编码。远端默认对
 
 `host/internal/server/` 处理回环 HTTP、主动建连、证书校验、连接复用和停机。`gateway/` 接收设备请求，鉴权后按路径和模型 ID 精确匹配，调用套餐适配器。一次模型请求最多提交一次。客户端取消、Relay 断开或 Host 停机时，尽快取消厂商请求并结算已有观测。
 
-[`turngate`](host/cmd/turngate/) 在 Host 本机管理设备校验记录、读取聚合统计和诊断。macOS 账号管理将待启用和正式配置分别存入登录钥匙串。切换期间仅用临时设备凭据检查回环账本和模型目录，完成后吊销。管理命令和服务共用 [设备配对](host/internal/devicekey/) 及[账号读取](host/internal/accounts/)逻辑。具体操作见[本机管理命令](deploy/README.md#本机管理命令)。
+[`turngate`](host/cmd/turngate/) 在 Host 本机管理设备校验记录、读取聚合统计和诊断。macOS 账号管理将待启用和正式配置分别存入登录钥匙串。管理命令和服务共用[设备配对](host/internal/devicekey/)及[账号读取](host/internal/accounts/)逻辑。具体操作见[本机管理命令](deploy/README.md#本机管理命令)。
+
+托管 Host 通过 `SIGUSR2` [热加载账号](host/internal/gateway/reload.go)。CLI 使用临时设备密钥从回环入口核对版本、加载次数和初始模型，完成后吊销密钥。新配置验证通过后原子替换路由，保留监听、Relay 连接、设备鉴权、账本和诊断。已经提交的生成请求继续结算。若切换失败，CLI 尝试恢复钥匙串并核对运行中的版本。只有从旧试用启动器首次迁移时需要核对落盘状态和重启。
+
+[模型发现](host/internal/gateway/discovery.go)按账号并行读取 Codex 或 OpenAI API 和 DeepSeek 的目录，GLM 使用 Coding Plan 支持的模型。每次更新同时发布选择器目录和请求路由。某一厂商读取失败时保留该账号已有路由，并在响应中标记 `stale`。切换账号时保留未变更厂商的目录，迟到的旧目录不能覆盖新路由。自行部署时保留显式 `*_MODELS` 白名单。
+
+GPT 订阅采用 [Codex 设备码授权](https://github.com/openai/codex/blob/main/codex-rs/login/src/device_code_auth.rs)。CLI 在授权后用同一工作区的令牌读取订阅额度，核验成功后才允许保存。Legacy 令牌单独存入钥匙串，正式配置和待启用配置按引用读取。更新其他厂商时两者共享同一份续期记录，重新登录 GPT 时创建独立记录。Host 合并并发续期，写回新令牌后再提交请求，不重放模型 POST。替换授权时先等待旧授权正在进行的续期结束，再停用旧来源。CLI 仅删除正式和待启用配置均不再引用的授权。
 
 跨端只依赖[线上契约](protocol/README.md)。生产模块不导入其他应用的代码。合成上游通过 Go 测试二进制注入，生产 Host 不提供自定义目标地址、调试转发或读取对话的接口。
 
@@ -69,7 +75,7 @@ GPT 的两种凭据都强制 `store:false`。按 [OpenAI 的数据控制说明](
 # 套餐使用边界
 
 - 智谱的[使用须知](https://docs.bigmodel.cn/cn/coding-plan/usage-notes.md)将 GLM Coding Plan 限定于本人和[指定工具与产品环境](https://docs.bigmodel.cn/cn/coding-plan/tool/others.md)，名单包含 OpenCode。[订阅协议](https://docs.bigmodel.cn/cn/terms/subscription-agreement.md)禁止通过聚合转发等方式向第三方提供服务。现有材料未明确说明本人通过自建网关使用 OpenCode 的情形。接入订阅前应先确认适用范围。
-- [OpenAI 的 Codex 认证说明](https://developers.openai.com/codex/auth/)介绍了 ChatGPT 登录和 API key 两种方式。Turngate 的订阅适配器需要手动更新访问令牌，尚未核实订阅后端对本接入方式的支持。切换到按量 API 需要主动配置，可能产生独立费用。
+- [OpenAI 的 Codex 认证说明](https://developers.openai.com/codex/auth/)介绍了 ChatGPT 登录和 API key 两种方式。Turngate 对 Legacy 设备码登录支持自动续期，直接配置的 `CODEX_ACCESS_TOKEN` 仍需手动更新。尚未核实订阅后端对本接入方式的支持。切换到按量 API 需要主动配置，可能产生独立费用。
 
 # 统计一致性
 
@@ -88,5 +94,5 @@ GPT 的两种凭据都强制 `store:false`。按 [OpenAI 的数据控制说明](
 - [OpenAI API 数据控制](https://developers.openai.com/api/docs/guides/your-data)：Responses 的应用状态、后台任务和数据保留限制。
 - [OpenCode V2 Server 插件](https://opencode.ai/docs/build/plugins/server)：未激活的模型模板、模型注册、连接作用域、重试和 Shell 钩子。
 - [智谱套餐使用须知](https://docs.bigmodel.cn/cn/coding-plan/usage-notes.md)、[支持工具](https://docs.bigmodel.cn/cn/coding-plan/tool/others.md)与[订阅协议](https://docs.bigmodel.cn/cn/terms/subscription-agreement.md)：个人使用、工具范围及第三方服务限制。
-- [Codex 认证](https://developers.openai.com/codex/auth/)：登录方式和凭据使用范围。
+- [Codex 认证](https://developers.openai.com/codex/auth/)与[设备码实现](https://github.com/openai/codex/blob/main/codex-rs/login/src/device_code_auth.rs)：登录方式、设备授权流程和凭据使用范围。
 - [智谱对话补全](https://docs.bigmodel.cn/api-reference/模型-api/对话补全.md)与 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion)：结束原因和用量字段。

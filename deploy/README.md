@@ -77,14 +77,31 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 
 ### 已安装 LaunchAgent 的 macOS Host
 
-1. 在已解锁的 Host 终端运行 `turngate auth login`，选择厂商并输入凭据。也可直接运行 `turngate auth login glm`、`turngate auth login deepseek` 或 `turngate auth login gpt`。验证只读取所选厂商的额度或模型列表，不调用模型。
+1. 在 Host 终端运行 `turngate auth login`，选择厂商。也可直接运行 `turngate auth login glm`、`turngate auth login deepseek` 或 `turngate auth login gpt`。SSH 会话的登录钥匙串可能处于锁定状态；此时先按 macOS 提示输入 Host 钥匙串密码，通常是这台 Mac 的登录密码。取消或解锁失败会停止操作。验证只读取所选厂商的额度或模型列表，不调用模型。
 2. 需要添加多家时，逐家选「仅保存，稍后启用」。`turngate auth list` 分别显示正式配置和待启用配置。重复登录同一家会替换它的凭据，保留其他已保存的厂商。
-3. 等正在生成的请求结束，运行 `turngate auth apply`，核对厂商后选「启用并重启」。也可以在最后一次登录时直接选「启用并重启」。只需配置一家。首次启用会结束临时试用，试用凭据不会迁移。
+3. 核对厂商后选「立即启用」，或运行 `turngate auth apply` 启用已暂存的账号。新版托管 Host 热加载配置，后续请求使用新账号，已有的生成和 Relay 连接继续运行。打开 Turngate 侧栏点「刷新模型」，或等下一次自动刷新。
 4. 用 `turngate devices add "Work MBP"` 为设备签发 Key，在 Host 剪贴板或当前终端领取一次。查看设备用 `turngate devices list`；吊销用 `turngate devices rm` 交互选择，或用 `turngate devices remove "Work MBP"` 按名称确认。重名时核对 ID。仅同机配对用 `turngate devices add --local`。
 
-账号管理使用国内智谱 Coding Plan 的 `glm-5.4` 和 DeepSeek 按量 API 的 `deepseek-flash`。GPT 需要填写可用模型 ID，并选择 OpenAI API Key 或手动更新的 Codex Access Token。访问令牌过期后重新登录。macOS 钥匙串命令对编码后的整行有 4095 字节限制，凭据过长时会拒绝写入。
+**首次从旧试用入口迁移**时，CLI 显示「迁移并启用」。等待生成结束再确认。CLI 会在运行中的试用 Host 上核对账本已落盘，然后重启一次；仍在等待试用绑定的启动器可直接迁移。试用凭据不会迁移。失败时 CLI 尝试还原试用配置，需通过原试用入口重新绑定。
 
-切换前 CLI 校验安装文件，并检查运行中 Host 的账本是否已落盘。重启后只核对本机模型目录，远端连接另看 `turngate logs`。切换失败时 CLI 会尝试还原原配置；若此前使用临时试用，需要通过原试用入口重新绑定。
+**已有正式账号**时，先确保 `turngate`、`turngate-host` 和安装文件校验值已配套更新。旧进程不支持热加载时，CLI 会保留原服务和待启用配置，需先[升级程序](#撤销与回退)。切换时 CLI 校验安装文件和本机配置回执，通知 Host 重读钥匙串，再核对新版本及初始模型。切换失败时会尝试还原并核验原配置。若提示无法确认恢复，检查 `turngate logs` 中的 `provider reload applied` 或 `provider reload rejected`，并核对设备上的模型。回执仅验证本机配置，无法确认远端连通性或厂商授权范围。
+
+### 托管模型目录
+
+- GPT 使用当前计费方式对应的目录。Codex 只发布可见的基础模型和已知的常规输入上限；OpenAI API 从该账号的模型列表中筛选适用 Responses 的文本模型。登录时保存的 GPT 模型用作初始目录。Connector 根据 OpenCode 模板另列 [Fast 和 Ultrafast](../connector/README.md#模型族与推理档位)，无需在 Host 填写带速度后缀的 ID。
+- 国内智谱 [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/faq.md) 使用 `glm-5.4`、`glm-5.3`、`glm-5.3-flash`。DeepSeek 按量 API 从[模型列表](https://api-docs.deepseek.com/api/list-models/)读取，以 `deepseek-flash` 作为初始模型。
+- Host 收到模型发现请求时并行查询动态目录，最多等待 5 秒，结果复用 30 秒。账号切换后可立即刷新。某家查询失败时沿用该账号最近的目录，首次读取失败时使用初始模型。若厂商明确返回空列表，撤下该厂商的模型。自行部署的 `*_MODELS` 仍是白名单。
+
+### GPT 登录
+
+在厂商菜单选择 GPT，或运行 `turngate auth login gpt`，可以选择两种方式：
+
+- **Codex Legacy · 设备码登录**（默认）：使用 ChatGPT 订阅。也可在交互式 SSH 终端运行 `turngate auth login gpt --headless`，直接进入此模式。Host 不打开浏览器，也不监听回调端口。
+- **OpenAI API Key · 按量计费**：输入模型 ID（多个用英文逗号分隔）和 API Key，CLI 用 OpenAI 模型列表验证权限。此模式不提供 ChatGPT 订阅额度。
+
+使用 Legacy 时，保持 SSH 窗口打开，在手机或另一台电脑访问终端显示的 [Codex 授权页](https://auth.openai.com/codex/device)，输入一次性设备码并确认工作区。仅使用自己发起的设备码，请勿分享。CLI 最多等待 15 分钟，按 `Ctrl+C` 可取消。如果设备码登录不可用，请检查 ChatGPT 安全设置及工作区策略。
+
+授权后 CLI 自动读取账户 ID、核验该工作区的订阅额度，并获取模型目录。额度核验失败会保留原配置；未能获取可用目录时需手填初始模型 ID。启用后，Host 使用同一份授权请求模型和额度，并在令牌临近过期时按需续期。授权失效时重新登录，不会自动切换到按量 API。
 
 ### 自行部署
 
@@ -93,6 +110,10 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 `turngate auth` 需要另行配置 macOS 用户级 LaunchAgent 和启动器。CLI 从 `~/Library/Application Support/Turngate/settings.json`（`0600`）读取 `label`、`local_port`、`domain`、`control` 和 `checksums`。安装目录权限为 `0700`，`checksums` 按相对路径记录 `bin/start.py`、`bin/turngate-host` 等安装文件的 SHA-256。启动器需使用同一目录下的 `devices/`、`usage.json` 和 `diagnostics/`，并由 LaunchAgent 在退出后重新拉起。
 
 钥匙串服务名使用 LaunchAgent 的 `label`。启用远端连接时，`registration` 存放独立的 Relay 注册凭据。`providers-pending` 用于暂存，`providers-v2` 用于正式配置。启动器只在正式配置存在时向 Host 传入 `GATEWAY_KEYCHAIN_SERVICE=<label>`，由 Host 读取正式账号；此时不再混用环境中的厂商凭据。不要把凭据写入 `settings.json` 或 LaunchAgent plist。
+
+启动器要用 `exec`（Python 中用 `os.execve` 等）将自身替换为 `turngate-host`，让 Host 直接接收 `SIGUSR2`。CLI 通过本机配置回执比对 Host 与 LaunchAgent 的进程号。两者不一致时停止切换，保留原服务和待启用配置，避免误停启动器。
+
+Codex Legacy 凭据存放在单独的钥匙串项目中。若编码后的写入命令超过 macOS `security -i` 的 4095 字节限制，只保存续期令牌和账户 ID，Host 下次使用时重新获取访问令牌。若仍然超限，CLI 会报告保存失败。
 
 ## 设备
 
@@ -118,7 +139,7 @@ Host 为每台设备保存一个 `0600` 文件，仅含标签、签发时间和�
 
 ## Host 用量与诊断
 
-使用本机管理命令时，`turngate usage` 查看今日和累计用量，`turngate logs` 查看最近 30 行，`turngate logs -f` 持续跟踪。设备端可在侧栏[预览并复制诊断报告](../connector/README.md#诊断与反馈)。
+使用本机管理命令时，`turngate usage` 查看今日和累计用量，`turngate logs` 查看最近 30 行，`turngate logs -f` 持续跟踪。设备端可在侧栏右上角[导出近 72 小时的 Connector 运行日志](../connector/README.md#导出日志)，与 Host 日志按 UTC 时间核对。
 
 在 Host 终端设置和服务相同的 `USAGE_FILE`，执行 `./bin/turngate-host usage`。命令只读已落盘的账本，按厂商和全部设备合计，分别列出今天和历史累计的调用、失败、中断、计量次数及输入、输出、缓存 Token。缓存已计入输入，中断已计入失败。此命令无需设备 Key，也不会访问厂商。
 
@@ -138,3 +159,4 @@ Host 默认向标准错误输出连接状态和每 15 秒汇总的非空诊断�
 
 - [腾讯云轻量应用服务器实例套餐](https://cloud.tencent.com/document/product/1207/44755)：用途范围和峰值带宽。
 - [systemd-analyze](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html)：单元离线校验；以实际主机安装版本的帮助信息为准。
+- [智谱 Coding Plan 常见问题](https://docs.bigmodel.cn/cn/coding-plan/faq.md)和 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/)：套餐模型及目录查询接口。

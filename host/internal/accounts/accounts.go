@@ -21,18 +21,22 @@ const (
 )
 
 type Profile struct {
+	Revision  string `json:"revision,omitempty"`
 	GLM       string `json:"glm,omitempty"`
 	DeepSeek  string `json:"deepseek,omitempty"`
 	OpenAI    string `json:"openai,omitempty"`
 	Codex     string `json:"codex,omitempty"`
+	Legacy    string `json:"legacy,omitempty"`
 	AccountID string `json:"account,omitempty"`
 	GPTModels string `json:"models,omitempty"`
 }
 
 var (
-	secret  = regexp.MustCompile(`^[!-~]+$`)
-	model   = regexp.MustCompile(`^(gpt-[a-zA-Z0-9]|o[0-9])[a-zA-Z0-9._-]{0,123}$`)
-	account = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	secret   = regexp.MustCompile(`^[!-~]+$`)
+	model    = regexp.MustCompile(`^(gpt-[a-zA-Z0-9]|o[0-9])[a-zA-Z0-9._-]{0,123}$`)
+	account  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	session  = regexp.MustCompile(`^codex-[0-9a-f]{32}$`)
+	revision = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
 func ValidateSecret(s string) error {
@@ -54,14 +58,21 @@ func ValidateModels(ids string) error {
 }
 
 func (p Profile) Validate() error {
-	if p == (Profile{}) {
+	if p.GLM == "" && p.DeepSeek == "" && p.OpenAI == "" && p.Codex == "" && p.Legacy == "" {
 		return errors.New("未配置厂商账号")
 	}
-	if p.OpenAI != "" && p.Codex != "" || p.AccountID != "" && (p.Codex == "" || !account.MatchString(p.AccountID) || devicekey.Reserved(p.AccountID)) {
+	if p.Revision != "" && !revision.MatchString(p.Revision) {
+		return errors.New("厂商配置版本无效")
+	}
+	if p.Legacy != "" && (!session.MatchString(p.Legacy) || p.Codex != "" || p.AccountID == "") {
+		return errors.New("Codex 登录记录无效，请重新登录")
+	}
+	codex := p.Codex != "" || p.Legacy != ""
+	if p.OpenAI != "" && codex || p.AccountID != "" && (!codex || !account.MatchString(p.AccountID) || devicekey.Reserved(p.AccountID)) {
 		return errors.New("请检查 OpenAI 登录方式和账户 ID")
 	}
-	if p.OpenAI != "" || p.Codex != "" || p.GPTModels != "" {
-		if p.OpenAI == "" && p.Codex == "" || ValidateModels(p.GPTModels) != nil {
+	if p.OpenAI != "" || codex || p.GPTModels != "" {
+		if p.OpenAI == "" && !codex || ValidateModels(p.GPTModels) != nil {
 			return errors.New("请检查 OpenAI 模型和凭据")
 		}
 	}
@@ -83,12 +94,15 @@ func (p Profile) Validate() error {
 
 // The macOS launcher uses a separate registration item. Check before the
 // first verification GET, not just when starting the gateway.
-func (p Profile) CheckRegistration(service string) error {
+func (p Profile) CheckRegistration(service string, extra ...string) error {
 	stored, err := keyring.Get(service, "registration")
+	if missing(err) {
+		return errors.New("Host 缺少 Relay 注册凭据，请检查安装")
+	}
 	if err != nil || stored == "" {
 		return errors.New("无法检查 Relay 注册凭据，请确认 Host 登录钥匙串已解锁")
 	}
-	for _, field := range []string{p.GLM, p.DeepSeek, p.OpenAI, p.Codex, p.AccountID} {
+	for _, field := range append([]string{p.GLM, p.DeepSeek, p.OpenAI, p.Codex, p.AccountID}, extra...) {
 		if stored == field || stored == "tg1-"+base64.StdEncoding.EncodeToString([]byte(field)) {
 			return errors.New("厂商账号不能使用 Relay 注册凭据")
 		}
@@ -96,11 +110,11 @@ func (p Profile) CheckRegistration(service string) error {
 	return nil
 }
 
-// Env is the complete managed inventory. Do not fall back to ambient vendor
-// credentials when a provider is missing or its authorization method changes.
+// Env supplies the managed credentials and initial routes. All domestic GLM
+// Coding Plan tiers share the same supported models. Never mix in ambient keys.
 func (p Profile) Env(fallback func(string) string) func(string) string {
 	values := map[string]string{
-		"GLM_API_KEY": p.GLM, "GLM_MODELS": "glm-5.4", "GLM_PLAN": "coding",
+		"GLM_API_KEY": p.GLM, "GLM_MODELS": "glm-5.4,glm-5.3,glm-5.3-flash", "GLM_PLAN": "coding",
 		"DEEPSEEK_API_KEY": p.DeepSeek, "DEEPSEEK_MODELS": "deepseek-flash",
 		"OPENAI_API_KEY": p.OpenAI, "CODEX_ACCESS_TOKEN": p.Codex,
 		"CODEX_ACCOUNT_ID": p.AccountID, "GPT_MODELS": p.GPTModels,

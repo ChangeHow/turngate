@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { CalendarHeatmap, type CalendarCell, type CalendarDay, type CalendarHeatmapProps } from '@thilakbhat/heatmap-ui';
 import '@thilakbhat/heatmap-ui/styles.css';
 import { prependBrand } from './brand.js';
-import type { Activity, Overview, PageRequest, PageResponses } from '../src/contracts.js';
+import type { Activity, Quota, Today, PageRequest, PageResponses } from '../src/contracts.js';
 
 const $ = (id: string) => document.getElementById(id)!;
 const chart = createRoot($('calendar'));
@@ -14,7 +14,7 @@ new ResizeObserver(([entry]) => {
   const next = entry?.contentRect.width;
   if (!next || next === width) return;
   width = next;
-  if (values) renderChart();
+  renderChart();
 }).observe($('calendar'));
 const colors = [1, 2, 3, 4].map(level => `var(--activity-${level})`);
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
@@ -24,25 +24,27 @@ function describe(day: CalendarCell) {
   const calls = day.value < 1000 ? day.value : `${+(day.value / 1000).toFixed(2)}k`;
   return `${day.date}\n${tokens} Token · ${calls} 次调用`;
 }
-let values: CalendarDay[] | null = null;
+let values: CalendarDay[] = [];
 let theme: string;
 
 export function setTheme(mode: string) {
   if (theme === mode) return;
   theme = mode;
-  if (values) renderChart();
+  renderChart();
 }
 
 function renderChart() {
-  const to = values?.at(-1)?.date;
-  if (width <= weekdayWidth || !values || !to) return;
+  if (width <= weekdayWidth || !theme) return;
+  // An empty calendar still has 53 weeks. Until the Host supplies its date,
+  // let the library mark every slot as unknown instead of inventing zeroes.
+  const to = values.at(-1)?.date ?? new Date().toISOString().slice(0, 10);
   const available = width - weekdayWidth;
   const gap = Math.min(3, Math.floor(available / (weeks * 4)));
   const cellSize = (available - (weeks - 1) * gap) / weeks;
   const props: CalendarHeatmapProps & { 'data-heatmap-theme': string; style: { '--weekday-width': string } } = {
     values, to, today: to, weeks, cellSize, gap, overflow: 'visible',
     showWeekdayLabels: true, style: { '--weekday-width': `${weekdayWidth}px` },
-    colors, emptyColor: 'var(--activity-empty)', 'data-heatmap-theme': theme,
+    colors, emptyColor: 'var(--activity-empty)', unknownOpacity: 0.7, 'data-heatmap-theme': theme,
     showLegend: true, legendLabels: { less: '少', more: '多', unknown: '暂无数据' },
     unitLabel: '次调用', tooltip: describe, cellLabel: describe,
   };
@@ -50,11 +52,15 @@ function renderChart() {
 }
 
 function calendar({ days }: Activity) {
-  if (!days?.some(day => day.known)) throw Error();
+  if (!days) {
+    $('activity-total').textContent = values.length ? '刷新失败，保留上次数据' : `近 ${weeks} 周 · —`;
+    return;
+  }
   values = days.map(({ date, value, known, tokens }) => ({ date, value, known, meta: tokens }));
   const total = days.reduce((sum, day) => sum + (day.known ? day.value : 0), 0);
   const partial = days.some(day => !day.known);
-  $('activity-total').textContent = `近 ${weeks} 周 · ${partial ? '已记录 ' : ''}${total.toLocaleString('zh-CN')} 次`;
+  $('activity-total').textContent = days.some(day => day.known)
+    ? `近 ${weeks} 周 · ${partial ? '已记录 ' : ''}${total.toLocaleString('zh-CN')} 次` : `近 ${weeks} 周 · —`;
   renderChart();
 }
 
@@ -92,7 +98,7 @@ function period(vendor: string, name: string, remaining: number, resetAt?: numbe
   return item;
 }
 
-function quotaCard({ label, windows, status }: Overview['quotas'][number]) {
+function quotaCard({ label, windows, status }: Quota) {
   const card = document.createElement('article');
   card.className = 'quota';
   const title = document.createElement('h3');
@@ -122,11 +128,12 @@ function quotaCard({ label, windows, status }: Overview['quotas'][number]) {
   return card;
 }
 
-function overview({ quotas, today, unsaved }: Overview) {
-  if (!today && !quotas?.length) throw Error();
-  const limits = document.createElement('div');
-  limits.className = 'limits';
-  limits.append(...quotas.map(quotaCard));
+function limits({ quotas }: PageResponses['/quotas']) {
+  $('quotas').replaceChildren(...quotas.map(quotaCard));
+  if (!quotas.length) $('quotas').textContent = '额度暂不可用';
+}
+
+function statistics({ today, unsaved }: Today) {
   $('plan').textContent = unsaved ? '统计尚未写入磁盘' : '';
   const stats = document.createElement('div');
   stats.className = 'stats';
@@ -140,11 +147,11 @@ function overview({ quotas, today, unsaved }: Overview) {
       metric('已计量调用', `${Measured} / ${Calls} 次`),
     );
   } else stats.textContent = '今日用量不可用';
-  $('usage').replaceChildren(limits, stats);
+  $('today').replaceChildren(stats);
 }
 
 export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', title: string, click: () => void) => HTMLButtonElement) {
-  function section<P extends '/activity' | '/overview'>(
+  function section<P extends '/activity' | '/quotas' | '/today'>(
     title: string, path: P, render: (value: PageResponses[P]) => void, unavailable: () => void,
   ) {
     const button = icon('RefreshCw', `刷新${$(title).textContent}`, refresh);
@@ -162,21 +169,10 @@ export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', tit
     }
     return refresh;
   }
-  const refreshCalendar = section('activity-title', '/activity', calendar, () => {
-    values = null;
-    $('activity-total').textContent = '';
-    chart.render('暂无逐日调用数据');
-  });
-  const refreshUsage = section('usage-title', '/overview', overview, () => {
-    $('plan').textContent = '';
-    $('usage').textContent = '暂无用量数据';
-  });
-  return () => {
-    values = null;
-    $('plan').textContent = $('activity-total').textContent = '';
-    $('usage').textContent = '正在读取…';
-    chart.render('正在读取…');
-    refreshCalendar();
-    refreshUsage();
-  };
+  const refreshCalendar = section('activity-title', '/activity', calendar, () => calendar({ days: null }));
+  const refreshLimits = section('quota-title', '/quotas', limits, () => limits({ quotas: [] }));
+  const refreshToday = section('today-title', '/today', statistics, () => statistics({ today: null, unsaved: false }));
+  void refreshCalendar();
+  void refreshToday();
+  void refreshLimits();
 }

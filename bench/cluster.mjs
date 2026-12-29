@@ -51,6 +51,7 @@ function run(dir, command, args, env) {
   }
   return {
     state,
+    reloadAccounts() { proc.kill('SIGUSR2'); },
     async metrics() {
       state.metrics = undefined;
       proc.kill('SIGUSR1');
@@ -68,7 +69,7 @@ function run(dir, command, args, env) {
   };
 }
 
-export async function cluster({ production = false, via = address => address, models = {}, paired = false } = {}) {
+export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'turngate-'));
   let host, relay, transport, control, data;
   const close = async () => {
@@ -110,7 +111,8 @@ export async function cluster({ production = false, via = address => address, mo
           GATEWAY_CERT: gateway.cert, GATEWAY_KEY_FILE: gateway.key,
           GATEWAY_ADDR: loopback, USAGE_FILE: ledger,
           ...(production ? { DEEPSEEK_MODELS: 'smoke', DEEPSEEK_API_KEY: secret() } : {
-            TURNGATE_FIXTURE: '1', GPT_MODELS: models.gpt, GLM_MODELS: models.glm, DEEPSEEK_MODELS: models.deepseek,
+            TURNGATE_FIXTURE: '1', TURNGATE_MANAGED: managed ? String(managed) : '',
+            GPT_MODELS: models.gpt, GLM_MODELS: models.glm, DEEPSEEK_MODELS: models.deepseek,
           }),
         });
       await eventually(() => host.state.host && host.state.connected && (production || host.state.up), 'Host registration');
@@ -127,6 +129,7 @@ export async function cluster({ production = false, via = address => address, mo
       get local() { return host.state.host; },
       get upstream() { return host.state.up; },
       metrics: () => relay.metrics(),
+      reloadAccounts: () => host.reloadAccounts(),
       async restartRelay() {
         const before = host.state.connected;
         await relay.stop();

@@ -1,6 +1,6 @@
 {
   "name": "turngate-connector",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "Models, usage and quotas for your Turngate gateway",
@@ -27,11 +27,7 @@
     "engines": { "openchamber": ">=2.10.3" },
     "contributes": {
       "panel": { "id": "turngate-connector", "name": "Turngate", "icon": "turngate.svg", "entry": "page/index.html" },
-      "providerLogos": {
-        "turngate-gpt": "turngate.svg",
-        "turngate-glm": "turngate.svg",
-        "turngate-deepseek": "turngate.svg"
-      },
+      "providerLogos": { "turngate": "turngate.svg" },
       "opencodePlugin": {
         "entry": "plugin",
         "options": [
