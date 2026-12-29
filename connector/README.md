@@ -5,27 +5,24 @@ Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。扩展页展
 在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装：
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.1.0
+https://github.com/ChangeHow/turngate.git#v0.2.0
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
 
-1. 本机模式先启动 Host，使 `http://127.0.0.1:9173/v1` 可用；远端模式先完成 [Host 与 Relay 配置](../deploy/README.md)。
+1. 在家中 Host [为该设备签发 Key](../deploy/README.md#设备)。每台设备单独签发，方便日后吊销。
 2. 启用已安装的 Turngate 扩展并批准 `opencodePlugin` 和 `service`。
-3. 打开 Turngate → Plugin options，在 **Device gateway key** 填入配对设备的网关 key。不要填 OpenAI、GLM 或 DeepSeek 凭据。
+3. 打开 Turngate → **Plugin options**，填写下表两项。请勿填入 OpenAI、GLM 或 DeepSeek 凭据。
 4. 保存后，模型选择器会出现 **Turngate GPT**、**Turngate GLM**、**Turngate DeepSeek** 中已配置的模型。打开侧栏 **Turngate** 管理模型，或在 **Settings → Usage** 选择 Turngate 查看明细。
 
-Plugin options 的连接字段：
-
-| 字段 | 本机 Host | 远端 Host |
+| 字段 | 远端设备 | OpenCode 与 Host 在同一台机器 |
 | --- | --- | --- |
-| `apiKey` | 设备 key，secret 字段 | 设备 key，secret 字段 |
-| `relayAddress` | 留空 | Relay 数据端 `host:port`，例如 `relay.example.com:9175`，不含 URL 协议和路径 |
-| `gatewayServerName` | 留空 | Host 证书上的 DNS 名，例如 `gateway.example.com`，不是 Relay 的证书名 |
-| `gatewayCA` | 留空 | 专用 Host CA PEM 文件的本机绝对路径，例如 `/absolute/path/host-ca.pem` |
-| `gzip` | 不影响本机直连 | **Compress remote requests**，默认 `true`；开启 Go zstd 和兼容的 Go gzip |
+| **Gateway domain** (`gatewayURL`) | 例如 `relay.example.com` | `local` |
+| **API Key** (`apiKey`，保密字段) | `keys issue` 输出的完整一行，包括句点和后缀 | `keys issue-local` 输出的密钥或现有的本机静态密钥 |
 
-三个远端字段必须全部留空或全部填写。CA 文件位于**运行 OpenCode 插件的机器**，仅分发 Host 专用公开 CA 证书。远端模式经 Relay 对 Host 直接建立并验证 TLS 1.3。配置不完整、CA 或证书校验失败不会回退到明文直连。
+远端默认使用 TCP 9175。仅当部署使用其他数据端口时，在域名后加 `:端口`。插件从 Key 中读取 Host 的专用公开 CA 证书，在发送凭据前验证 TLS 1.3 和 `host.<网关域名>`。无需下载证书、指定路径或设置压缩参数。连接失败或缺少配置时不会回退到明文直连。`local` 显式选择固定回环地址 `http://127.0.0.1:9173/v1`。
+
+从 `v0.1.0` 升级时，先按[部署说明](../deploy/README.md#设备)准备 Host 和新 Key，再安装新版并填写两项。旧远端 Key 缺少证书信息。确认模型加载后在 Host 吊销旧授权。
 
 两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。模型列表每分钟刷新；401/403 会清空模型，暂时网络故障保留上次列表。修改 Plugin options 由宿主重新加载插件，无需手动改 OpenCode 配置。
 
@@ -89,7 +86,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.1.0 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.0 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。
@@ -98,7 +95,7 @@ SDK 校验通过 Bun 读取该源码目录的实际 manifest/Usage schema，以�
 
 `check-web` 还需要同一 checkout 已构建的 Web 静态资源和可用的托管 OpenCode 构建依赖。它创建临时 HOME、XDG、文件 vault 和工作区，只监听回环地址。测试进程优先解析同一 checkout 的 SDK 源码，并跳过宿主启动时附带的两个创作 Skill；不改宿主源码或日常配置。测试结束时关闭进程并移除临时目录。
 
-已用 OpenChamber Web 2.11.0、托管 OpenCode 2.6.4 和合成上游验证安装后的 zstd 请求、三家模型生成、四个并发会话、原生 Usage、限额拒绝、重新配对、Relay 重连后原会话的工具回合和撤权。另行使用真实 GLM、DeepSeek 完成长对话及界面检查。详见[验收记录](../bench/README.md)。
+`v0.1.0` 已用 OpenChamber Web 2.11.0、托管 OpenCode 2.6.4 和合成上游验证安装后的 zstd 请求、三家模型生成、四个并发会话、原生 Usage、限额拒绝、重新配对、Relay 重连后原会话的工具回合和撤权。另行使用真实 GLM、DeepSeek 完成长对话及界面检查。详见[验收记录](../bench/README.md)。
 
 # 更新厂商品牌图标
 

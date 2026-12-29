@@ -299,7 +299,8 @@ func TestFixtureHost(t *testing.T) {
 		"GPT_MODELS":      cmp.Or(os.Getenv("GPT_MODELS"), "fixture-gpt"),
 		"GLM_MODELS":      cmp.Or(os.Getenv("GLM_MODELS"), "fixture-glm"),
 		"DEEPSEEK_MODELS": cmp.Or(os.Getenv("DEEPSEEK_MODELS"), "fixture-deepseek"),
-		"GATEWAY_KEYS":    os.Getenv("GATEWAY_KEYS"), "USAGE_FILE": os.Getenv("USAGE_FILE"), "RELAY_KEY": os.Getenv("RELAY_KEY"),
+		"GATEWAY_KEYS":    os.Getenv("GATEWAY_KEYS"), "GATEWAY_KEY_DIR": os.Getenv("GATEWAY_KEY_DIR"),
+		"USAGE_FILE": os.Getenv("USAGE_FILE"), "RELAY_KEY": os.Getenv("RELAY_KEY"),
 	}
 	g, err := New(func(key string) string { return settings[key] })
 	if err != nil {

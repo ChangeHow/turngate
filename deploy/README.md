@@ -9,10 +9,10 @@
 | 持有者 | 需要的材料 | 不应获得的材料 |
 | --- | --- | --- |
 | Relay | 控制端证书及私钥、独立 `RELAY_KEY` | Host 私钥、设备密钥、厂商凭据 |
-| Host | 厂商凭据、所有设备密钥、`RELAY_KEY`、控制端信任根、Host 自己的证书和私钥 | 控制端私钥 |
-| 单台设备 | 自己的配对密钥、Host 公开 CA 证书、Host 证书 DNS 名和 Relay 数据地址 | 其他设备或服务端的密钥 |
+| Host | 厂商凭据、设备校验记录、`RELAY_KEY`、控制端信任根、Host 自己的证书和私钥 | 控制端私钥 |
+| 单台设备 | 网关域名和自己的完整 Key（内含 Host 专用公开 CA 证书） | 其他设备或服务端的密钥 |
 
-密钥由受信任的密码管理器生成，推荐每把使用独立的 32 个随机字节，编码为 64 位十六进制。设备密钥须至少 32 个可打印 ASCII 字符，不含空白和逗号。不要把值放进 shell 参数、命令历史、服务模板、源码或日志。控制端的注册摘要也按密钥保护。
+设备密钥由 Host 生成。控制密钥和旧版静态设备密钥各自独立，推荐由受信任的密码管理器生成 32 个随机字节，编码为 64 位十六进制。静态设备密钥须至少 32 个可打印 ASCII 字符，不含空白和逗号。不要把值放进 shell 参数、命令历史、服务模板、源码或日志。控制端的注册摘要也按密钥保护。
 
 ## 签发证书
 
@@ -25,12 +25,12 @@ sh deploy/identity.sh relay.example.com "${IDENTITY_DIR:?}/control"
 
 ```sh
 # Host
-sh deploy/identity.sh gateway.example.com "${IDENTITY_DIR:?}/gateway"
+sh deploy/identity.sh host.relay.example.com "${IDENTITY_DIR:?}/gateway"
 ```
 
 每次创建新的 `0700` 目录，拒绝覆盖已有目录。`server.pem` 和 `server.key` 只交给本端进程，`ca.pem` 交给验证对端的一方。通过可信的独立渠道核对脚本输出的 CA 指纹。私钥文件未加密，只在私有运行目录内使用；长期保管由外部安全存储负责。脚本退出时删除一次性签发私钥。服务端证书有效期 365 天，使用该脚本更新时要同步更换对应验证方的 `ca.pem`。
 
-Host 的证书名只用于内层 TLS 的 SNI 和校验，不需要指向家庭公网 IP。设备的 `gatewayCA` 必须是 Host 的公开 `ca.pem`，不要将 Relay 的信任根用于此处。Host 校验控制端时可用系统根；采用脚本签发的控制端证书时要提供独立的 `RELAY_CA`。
+设备填写的域名是 `relay.example.com`，DNS 指向 Relay。Host 证书的 DNS 名须为 `host.relay.example.com`，只用于内层 TLS 的 SNI 和校验，无需另配 DNS。Host 为设备签发 Key 时使用自己的专用 `gateway/ca.pem`。Host 校验控制端时可用系统根；采用脚本签发的控制端证书时要提供独立的 `RELAY_CA`。
 
 # 启动顺序
 
@@ -73,17 +73,40 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 
 ## 设备
 
-为每台设备添加独立密钥到 Host 的 `GATEWAY_KEYS` 后受控重启 Host。在 [OpenChamber Plugin options](../connector/README.md) 中填好 `apiKey`、`relayAddress`（例如 `relay.example.com:9175`）、`gatewayServerName`（例如 `gateway.example.com`）和本机 `gatewayCA` 绝对路径。设备不需要登录厂商账号。
+在 Host 上执行以下管理命令。无需开放管理端口。命令和运行中的 Host 必须使用同一个 `GATEWAY_KEY_DIR` 绝对路径。首次配置时，在 Host 的启动环境中也设置该变量，移除 `GATEWAY_KEYS`，再启动 Host。目录中没有设备记录时拒绝所有设备，仍可在 Host 本机管理。
 
-保留 **Compress remote requests**（配置名 `gzip`）默认开启。确认扩展内的 `turngate-compress` 匹配运行 OpenCode 的设备平台且可执行。升级时先更新 Host，设备刷新模型后会协商 zstd。回退到只支持 gzip 的 Host 后，先手动刷新模型再提交新请求；已发出的请求不会重试。
+```sh
+export GATEWAY_KEY_DIR="$HOME/.turngate/devices"
+mkdir -p -m 700 "$GATEWAY_KEY_DIR"
+install -m 600 "${IDENTITY_DIR:?}/gateway/ca.pem" "$GATEWAY_KEY_DIR/host-ca.pem"
+./bin/turngate-host keys issue "Office laptop"
+./bin/turngate-host keys list
+```
+
+`install` 只在首次配置远端签发时执行。使用与当前 Host 证书匹配的专用自签 CA，禁止复制任何私钥到设备目录。`keys issue` 一次性输出完整 Key。请在私密终端操作，通过安全渠道交给对应设备。在 [Plugin options](../connector/README.md#使用方式) 填入 **Gateway domain**（示例 `relay.example.com`）和 **API Key**（完整一行），保存后自动发现模型。
+
+仅同机使用时省略 `install`，用 `./bin/turngate-host keys issue-local "Home"` 签发不含 CA 的密钥，域名填 `local`。两种签发格式共用同一套设备权限，`issue-local` 只决定输出格式，不限制持有者的网络来源。
+
+Host 为每台设备保存一个 `0600` 文件，仅含标签、签发时间和访问令牌的 SHA-256 摘要。`keys list` 仅列出 ID、UTC 签发时间和标签。ID 是摘要的前 16 个十六进制字符，不能用来登录。遗失 Key 时先吊销再签发。更换 Host CA 后需同步更新 `host-ca.pem`，重新配对并吊销原有授权；更换证书本身不会删除授权记录。
+
+远端自动压缩。确认扩展内的 `turngate-compress` 匹配运行 OpenCode 的设备平台且可执行。升级时先更新 Host，设备刷新模型后会协商 zstd。回退到只支持 gzip 的 Host 后，先手动刷新模型再提交新请求；已发出的请求不会重试。
 
 先检查模型发现、额度和 Usage。在允许消耗真实额度后，再发一次最短模型请求，核对 `Calls`、`Measured` 和缓存输入。查询额度失败与模型调用失败应分别排查。用 `SIGUSR1` 读取 Relay [传输计数](../protocol/README.md#relay-与-host)，不要记录包体或请求头。
 
+## Host 用量与诊断
+
+在 Host 终端设置和服务相同的 `USAGE_FILE`，执行 `./bin/turngate-host usage`。命令只读已落盘的账本，按厂商和全部设备合计，分别列出今天和历史累计的调用、失败、中断、计量次数及输入、输出、缓存 Token。缓存已计入输入，中断已计入失败。此命令无需设备 Key，也不会访问厂商。
+
+Host 默认向标准错误输出连接状态和每 15 秒汇总的非空诊断窗口。可将 `GATEWAY_LOG_DIR` 指向另一个已建好的 `0700` 私有目录，保留 `host.log` 和 `host.log.1`，各至多 1 MiB。时间为 UTC。按事件、厂商和 HTTP 状态汇总次数、平均耗时和最大耗时（毫秒），不写设备标识、请求内容或厂商错误原文。
+
+`unauthorized` 表示设备鉴权失败；若同时出现 `key_store_error`，检查目录和记录权限。`upstream_rejected` 表示上游拒绝，`upstream_transport` 表示连接失败，`interrupted` 表示传输或生成中断。`quota_unavailable` 表示额度查询部分或全部不可用。`missing_usage` 表示响应结束但没有完整用量。
+
 # 撤销与回退
 
-- 撤销单台设备：从 Host 的 `GATEWAY_KEYS` 移除对应密钥并重启。其他设备密钥和账本保持不变。最后一把密钥也需要撤销时，停止 Host 或先配置替代密钥。仅卸载客户端不会撤销已发出的设备密钥。
+- 目录模式：核对 `keys list` 输出后运行 `./bin/turngate-host keys revoke <ID>`。下一次请求立即失效，复用的连接也会重新鉴权。已发给厂商的请求可以继续结束。无须重启，可吊销最后一把密钥。恢复备份时避免还原已吊销的记录。
+- 静态模式：在 Host 私有环境中通过英文逗号分隔 `GATEWAY_KEYS`，每台设备一把。移除对应值后重启 Host。撤销最后一把时停止 Host 或改用空的设备目录。仅卸载客户端不会撤销密钥。
 - 更新证书或程序：先确认 `unsaved:false`、备份聚合账本并保留旧版程序和配置。等在途请求结束后再切换；正在执行的请求可能中断，Turngate 不自动重放。
-- 退回同机：清空 Host 的 `RELAY_HOST` 并受控重启；同机设备清空三个远端字段。远端设备应停用扩展。停用新 Relay 单元，并仅撤销为它新增的端口和 DNS 记录。保留原有服务、管理连接和账本。
+- 退回同机：清空 Host 的 `RELAY_HOST` 并受控重启；同机设备填写 `local` 和同机密钥。远端设备应停用扩展。停用新 Relay 单元，并仅撤销为它新增的端口和 DNS 记录。保留原有服务、管理连接和账本。
 - 账本异常：保留原文件，排查磁盘空间、目录权限、文件格式和写入实例数。恢复时只使用经核对的备份，不用空文件覆盖历史数据。重启会丢失尚未落盘的计数。
 
 # 资料

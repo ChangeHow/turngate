@@ -22,10 +22,17 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 已部署 Host 的用户，在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址：
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.1.0
+https://github.com/ChangeHow/turngate.git#v0.2.0
 ```
 
-该 tag 的根目录是预构建扩展，支持 macOS 和 Linux 的 ARM64、x86-64。默认分支是三端源码。安装后启用扩展，批准插件和服务权限，在 **Plugin options** 中填入设备密钥。远端设备还需要 Relay 数据地址、Host 证书域名和本机的 Host CA 文件路径，详见[连接配置](connector/README.md#使用方式)。仓库和安装包不提供账号或共享网关。
+启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
+
+- **Gateway domain**：自己的网关域名，例如 `relay.example.com`。
+- **API Key**：在家中 Host [为这台设备签发](deploy/README.md#设备)的完整 Key。整行粘贴，包含句点后的部分。
+
+保存后自动加载可用模型，设备无需安装证书或登录厂商。管理设备、查看[用量和诊断](deploy/README.md#host-用量与诊断)都可在 Host 本机完成。详见[连接配置](connector/README.md#使用方式)。
+
+该 tag 的根目录是预构建扩展，支持 macOS 和 Linux 的 ARM64、x86-64。默认分支是三端源码。仓库和安装包不提供账号或共享网关。
 
 # 无需厂商账号的验证
 
@@ -42,10 +49,10 @@ make check
 
 # 本机接入
 
-1. 在 Host 的私有运行环境中注入 `GATEWAY_KEYS`，每台设备一把独立的高熵随机密钥，用英文逗号连接。建议使用 32 个随机字节的十六进制表示。严禁与厂商或 Relay 密钥共用。
+1. 在 Host 设置 `GATEWAY_KEY_DIR`，指向权限为 `0700` 的独立目录，用 `./bin/turngate-host keys issue-local "设备名称"` [签发同机密钥](deploy/README.md#设备)。也支持原有的 `GATEWAY_KEYS` 静态列表，两者互斥。设备、厂商和 Relay 的密钥必须各自独立。
 2. 从下表选择至少一套凭据和对应的模型 ID。模型列表按英文逗号分隔，ID 需在全部套餐中唯一。使用账号实际可用的模型名，Host 不主动枚举厂商目录。
 3. 将 `USAGE_FILE` 指向独立、私有、持久且可写的绝对路径，运行 `./bin/turngate-host`。默认监听 `127.0.0.1:9173`。未设置 `RELAY_HOST` 时只提供本机 API。
-4. 在 OpenChamber 安装 [Connector](connector/README.md)，通过 Plugin options 的 secret 字段填本机配对密钥，三个远端字段留空。多台设备接入见[部署、证书与配对](deploy/README.md)。
+4. 在 OpenChamber 安装 [Connector](connector/README.md)，将 **Gateway domain** 设为 `local`，在 **API Key** 填同机密钥。多台设备接入见[部署、证书与配对](deploy/README.md)。
 
 | 接入方式 | Host 凭据 | 模型列表 | 协议与额度 |
 | --- | --- | --- | --- |

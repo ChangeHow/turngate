@@ -23,8 +23,10 @@ const expectedCatalog = {
   [ids.glm]: { family: 'glm', variants: ['low', 'high', 'max'], defaultVariant: 'max' },
   [ids.deepseek]: { family: 'deepseek-flash', variants: ['none', 'low', 'high', 'max'], defaultVariant: 'high' },
 };
-const c = await cluster({ models: ids });
-const invalidKey = randomBytes(32).toString('hex');
+const paired = tag !== 'v0.1.0';
+const c = await cluster({ models: ids, paired });
+const invalidKey = paired ? `sk-turngate-${randomBytes(32).toString('hex')}.${c.key.split('.')[1]}` : randomBytes(32).toString('hex');
+const secrets = [c.key, invalidKey].map(value => value.split('.')[0]);
 const base = join(c.dir, 'oc');
 const data = join(base, 'data');
 const chats = join(base, 'chats');
@@ -128,7 +130,7 @@ async function api(path, method = 'GET', body) {
     body: body && JSON.stringify(body),
   });
   const text = await res.text();
-  assert.ok(!text.includes(c.key) && !text.includes(invalidKey), 'device secret was echoed');
+  assert.ok(!secrets.some(token => text.includes(token)), 'device secret was echoed');
   const result = text.startsWith('{') || text.startsWith('[') ? JSON.parse(text) : {};
   if (!res.ok) {
     const code = [result.code, result.error, result.name].find(v => typeof v === 'string' && /^[\w-]{1,64}$/.test(v));
@@ -291,7 +293,7 @@ async function verify() {
   console.log('Plugin delivery', setup.delivery, 'vault', setup.secretStorage);
   assert.equal(setup.delivery, 'file');
   assert.equal(setup.secretStorage, 'mounted');
-  const options = { apiKey: c.key, ...c.options, gzip: true };
+  const options = { apiKey: c.key, ...c.options };
   await api(path, 'PUT', { options });
   await checkState('vault configuration');
   await api(root + '/capabilities', 'PUT', { granted });
@@ -458,7 +460,7 @@ async function checkState(stage) {
       const bytes = await readFile(join(file.parentPath, file.name)).catch(err => {
         if (err.code !== 'ENOENT') throw err;
       });
-      assert.ok(!bytes?.includes(c.key) && !bytes?.includes(invalidKey), `Plaintext device key in temporary ${file.name} after ${stage}`);
+      assert.ok(!secrets.some(token => bytes?.includes(token)), `Plaintext device key in temporary ${file.name} after ${stage}`);
     }
   }
 }

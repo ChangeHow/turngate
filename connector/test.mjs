@@ -533,7 +533,7 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
   }
 });
 
-function transportContext(options = { apiKey: key }) {
+function transportContext(options = { gatewayURL: 'local', apiKey: key }) {
   const transforms = [], hooks = [], shellHooks = [];
   const methods = new Map();
   let integration;
@@ -681,7 +681,8 @@ test('initialization failure closes the transport and incomplete remote options 
   const savedFetch = globalThis.fetch;
   const savedRoot = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
   process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
-  globalThis.fetch = async () => { assert.fail('Failed initialization must not discover over a fallback URL'); };
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw Error('Unexpected discovery'); };
   let closed = 0;
   try {
     const failure = transportContext();
@@ -695,12 +696,16 @@ test('initialization failure closes the transport and incomplete remote options 
     const incomplete = transportContext({ apiKey: key, relayAddress: 'relay.example.com:443' });
     await assert.rejects(plugin.setup(incomplete.ctx), /Turngate initialization failed/);
     assert.equal(incomplete.transforms.length, 0);
+    const missing = transportContext({ apiKey: key });
+    const close = await plugin.setup(missing.ctx);
+    await close();
     const invalidKey = transportContext({ apiKey: 'short' });
     const cleanup = await plugin.setup(invalidKey.ctx, async () => { assert.fail('An invalid key must not open a transport'); });
     const providers = [];
     invalidKey.transforms[0]({ get: () => undefined, add: provider => providers.push(provider) });
     assert.ok(providers.every(provider => provider.models.length === 0));
     await cleanup();
+    assert.equal(requests, 0, 'Failed initialization must not discover over a fallback URL');
   } finally {
     globalThis.fetch = savedFetch;
     if (savedRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
@@ -731,9 +736,10 @@ test('dist is a standalone executable extension with no runtime dependencies or 
     assert.match(notices, /Magpie Connector[\s\S]*lucide-react[\s\S]*klauspost\/compress/);
     assert.match(notices, /@lobehub\/icons[\s\S]*Copyright \(c\) 2023 LobeHub/);
     const options = manifest.openchamber.contributes.opencodePlugin.options;
-    assert.deepEqual(options.map(option => option.id), ['apiKey', 'relayAddress', 'gatewayServerName', 'gatewayCA', 'gzip']);
+    assert.deepEqual(options.map(option => option.id), ['gatewayURL', 'apiKey']);
+    assert.deepEqual(options.map(option => option.label), ['Gateway domain', 'API Key']);
     assert.equal(options.find(option => option.id === 'apiKey').secret, true);
-    assert.equal(options.find(option => option.id === 'gzip').default, true);
+    assert.ok(options.every(option => option.default === undefined));
     // Listing providers would require stored vendor logins and deliver them to the service.
     assert.deepEqual(manifest.openchamber.contributes.quota.providers, []);
     const run = spawnSync(process.execPath, ['--input-type=module', '-e', `

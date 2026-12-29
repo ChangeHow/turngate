@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/ChangeHow/turngate/host/internal/diagnostics"
 )
 
 const maxObservedBody = 32 << 20
@@ -27,10 +28,14 @@ func openLedger(path string) (*ledger, error) {
 	if path == "" {
 		path = ".state/usage.json"
 	}
-	l := &ledger{path: path, days: map[string]map[string]counts{}}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
+	return readLedger(path)
+}
+
+func readLedger(path string) (*ledger, error) {
+	l := &ledger{path: path, days: map[string]map[string]counts{}}
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return l, nil
@@ -74,7 +79,14 @@ func (l *ledger) record(id string, c counts) {
 	if l.days[day] == nil {
 		l.days[day] = map[string]counts{}
 	}
-	v := l.days[day][id]
+	l.days[day][id] = l.days[day][id].plus(c)
+	l.unsaved = l.persist() != nil
+	if l.unsaved {
+		diagnostics.Log.Print("usage persistence failed")
+	}
+}
+
+func (v counts) plus(c counts) counts {
 	v.Calls += c.Calls
 	v.Failures += c.Failures
 	v.Interrupted += c.Interrupted
@@ -83,11 +95,7 @@ func (l *ledger) record(id string, c counts) {
 	v.Cached += c.Cached
 	v.Measured += c.Measured
 	v.Bytes += c.Bytes
-	l.days[day][id] = v
-	l.unsaved = l.persist() != nil
-	if l.unsaved {
-		log.Print("usage persistence failed")
-	}
+	return v
 }
 
 func (l *ledger) persist() error {

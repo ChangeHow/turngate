@@ -1,6 +1,6 @@
 {
   "name": "turngate-connector",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Models, usage and quotas for your Turngate gateway",
@@ -37,40 +37,19 @@
         "entry": "plugin",
         "options": [
           {
+            "id": "gatewayURL",
+            "type": "string",
+            "label": "Gateway domain",
+            "placeholder": "gateway.example.com",
+            "description": "Enter the domain from your Host. Use local only when OpenCode runs on the Host."
+          },
+          {
             "id": "apiKey",
             "type": "string",
             "secret": true,
-            "label": "Device gateway key",
-            "placeholder": "Turngate gateway key",
-            "description": "The paired device key. Never enter a vendor credential."
-          },
-          {
-            "id": "relayAddress",
-            "type": "string",
-            "label": "Relay address",
-            "placeholder": "relay.example.com:443",
-            "description": "Remote mode: relay host:port. Leave all three remote fields empty for the local Host."
-          },
-          {
-            "id": "gatewayServerName",
-            "type": "string",
-            "label": "Host certificate DNS name",
-            "placeholder": "gateway.example.com",
-            "description": "The Host certificate DNS name, not the relay name. Required in remote mode."
-          },
-          {
-            "id": "gatewayCA",
-            "type": "string",
-            "label": "Host CA PEM path",
-            "placeholder": "/absolute/path/to/host-ca.pem",
-            "description": "Absolute local path to the dedicated Host CA PEM file. Required in remote mode."
-          },
-          {
-            "id": "gzip",
-            "type": "boolean",
-            "label": "Compress remote requests",
-            "default": true,
-            "description": "Compress each request independently with Zstandard or gzip, depending on Host support."
+            "label": "API Key",
+            "placeholder": "sk-turngate-…",
+            "description": "Paste the full key issued on your Turngate Host. Models load automatically after saving."
           }
         ]
       },

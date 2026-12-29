@@ -81,7 +81,7 @@ function project(key: string | null, quota: ResponseData, daily: ResponseData, k
   };
   if (!key) {
     for (const vendor of vendors) result[vendor] = {
-      ok: false, configured: false, error: 'Set the device gateway key in Plugin options.', usage: null,
+      ok: false, configured: false, error: 'Set Gateway domain and API Key in Plugin options.', usage: null,
     };
     return { result, overview };
   }
@@ -140,7 +140,7 @@ function native(results: Record<Vendor, UsageResult>, configured: boolean, notic
   return {
     ok, configured, planLabel: notices.join(' · ').slice(0, 128) || null,
     ...(ok ? {} : { error: rejected ? 'Gateway key rejected' :
-      configured ? 'Gateway quota and usage unavailable.' : 'Set the device gateway key in Plugin options.' }),
+      configured ? 'Gateway quota and usage unavailable.' : 'Set Gateway domain and API Key in Plugin options.' }),
     usage: ok ? { windows } : null,
   };
 }

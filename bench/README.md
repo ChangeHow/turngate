@@ -72,7 +72,7 @@
 
 # 三机公网传输
 
-工作电脑 M4 运行编译后的 Connector，上海腾讯云 Linux x86-64 VPS 运行正式 Relay，家中 Mac mini M2 运行带本机合成上游的 Host。两条公网路径都经过现有 SSH，关闭 SSH 压缩；控制链路经 Mac mini 的物理网口，另含本地局域网转送。所有 Turngate 监听仅绑定回环，不改 DNS、防火墙或现有 OpenChamber Relay。
+本地 Mac mini M4 运行编译后的 Connector，上海腾讯云 Linux x86-64 VPS 运行正式 Relay，家中 Mac mini M2 运行带本机合成上游的 Host。两条公网路径都经过现有 SSH，关闭 SSH 压缩；控制链路经家中 Mac mini 的物理网口，另含本地局域网转送。所有 Turngate 监听仅绑定回环，不改 DNS、防火墙或现有 OpenChamber Relay。
 
 该测试包含实际 VPS 出口竞争和额外 SSH 封装。未验证正式域名、直接开放的 TCP 端口、办公室到家庭的特定路由或跨日稳定性。复用预热连接，P50 使用最近秩法，列出最大值和 2 秒内的请求数。字节为 Relay 统计的设备到 Host 方向，包含内层 TLS，不含外层 TLS、yamux、SSH 或 TCP/IP。
 

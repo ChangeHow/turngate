@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
@@ -52,6 +52,42 @@ test('production Host and Relay serve the compiled connector over verified end-t
   try {
     assert.equal((await get(invalid.baseURL, '/models', revoked)).status, 401);
   } finally { await invalid.close(); }
+});
+
+test('Host-issued domain and key pair without a client file; live revocation preserves the other device and usage', async t => {
+  const c = await cluster({ paired: true });
+  t.after(c.close);
+  const keys = (...args) => c.manage('keys', ...args);
+  const [id, , label] = keys('list').split('\t');
+  assert.equal(label, 'Laptop');
+  assert.ok(/^[a-f0-9]{16}$/.test(id) && !keys('list').includes('sk-turngate-'));
+  assert.deepEqual(Object.keys(c.options), ['gatewayURL']);
+  // A valid pairing must not mask an invalid destination or enable plaintext.
+  for (const gatewayURL of ['', 'local', undefined, 'http://relay.test', 'relay.test:0', 'relay.test:70000',
+    'relay.test/path', 'https://user@relay.test/v1', '127.0.0.1', 'relay.test?query']) {
+    await assert.rejects(openTransport({ gatewayURL }, c.key), error => !error.message.includes(c.key.split('.')[0]));
+  }
+  assert.equal((await json(c.baseURL, '/models', c.key)).data.length, 3);
+  const key = keys('issue', 'Second device');
+  const second = await openTransport({ gatewayURL: `https://${c.options.gatewayURL}/v1` }, key);
+  t.after(second.close);
+  const other = { baseURL: second.baseURL, key };
+  const wrongCA = new X509Certificate(await readFile(c.relayCA)).raw.toString('base64url');
+  const bad = `${key.split('.')[0]}.${wrongCA}`;
+  const rejected = await openTransport(c.options, bad);
+  t.after(rejected.close);
+  assert.equal((await get(rejected.baseURL, '/models', bad)).status, 502);
+  assert.match(await (await post(c, body())).text(), /data: \[DONE\]/);
+  keys('revoke', id);
+  assert.equal((await post(c, body())).status, 401);
+  assert.equal((await get(c.baseURL, '/usage', c.key)).status, 401);
+  assert.match(await (await post(other, body())).text(), /data: \[DONE\]/);
+  assert.equal((await stats(c)).requests, 2);
+  assert.equal(total((await usage(other)).days, 'deepseek').Measured, 2);
+  const report = c.manage('usage');
+  assert.match(report, /All time\s+deepseek\s+2\s+0\s+0\s+2\s+24690\s+558\s+18000/);
+  assert.ok(!report.includes('sk-turngate-') && !report.includes('Laptop'));
+  assert.equal((await get(c.local, '/health', keys('issue-local', 'Home'))).status, 200);
 });
 
 test('revoking one paired device blocks its next POST and preserves the shared ledger for the other', async t => {

@@ -32,6 +32,42 @@ function address(value: string) {
   return { hostname, port };
 }
 
+export class PairingError extends Error {}
+
+// Only this prefix is an HTTP credential. The suffix provisions a single
+// trust anchor locally, before the first network operation.
+const paired = /^(sk-turngate-[0-9a-f]{64})\.([A-Za-z0-9_-]{1,5462})$/;
+export function deviceToken(key: string) {
+  return paired.exec(key)?.[1] ?? key;
+}
+
+function pairedDestination(value: unknown, key: string) {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!name) throw new PairingError('请在 Plugin options 中填写 Gateway domain。');
+  if (name === 'local') {
+    if (key.startsWith('sk-turngate-') && !/^sk-turngate-[0-9a-f]{64}$/.test(key)) {
+      throw new PairingError('远端 Key 需要填写网关域名。');
+    }
+    return;
+  }
+  const match = /^(?:https:\/\/)?([a-z0-9.-]+)(?::(\d{1,5}))?(?:\/v1)?\/?$/.exec(name);
+  const hostname = match?.[1] ?? '';
+  const port = Number(match?.[2] ?? 9175);
+  const servername = `host.${hostname}`;
+  if (!dnsName(hostname) || !dnsName(servername) || /^[0-9.]+$/.test(hostname) || port < 1 || port > 65535) {
+    throw new PairingError('请检查 Gateway domain，例如 gateway.example.com。');
+  }
+  try {
+    const encoded = paired.exec(key)?.[2];
+    if (!encoded) throw Error();
+    const cert = new X509Certificate(Buffer.from(encoded, 'base64url'));
+    if (!cert.ca || !cert.verify(cert.publicKey) || cert.raw.toString('base64url') !== encoded) throw Error();
+    return { hostname, port, servername, ca: cert.toString(), rejectUnauthorized: true, minVersion: 'TLSv1.3' as const };
+  } catch {
+    throw new PairingError('请粘贴家中 Host 签发的完整远端 Key。');
+  }
+}
+
 function fail(res: ServerResponse, status: number) {
   if (res.headersSent || res.destroyed) {
     res.destroy();
@@ -62,9 +98,15 @@ async function payload(req: IncomingMessage, codec: Compressor | undefined, zstd
   return { data: raw, encoding } as const;
 }
 
-async function destination(options: Record<string, unknown>) {
+async function destination(options: Record<string, unknown>, key: string) {
   const { relayAddress = '', gatewayCA = '', gatewayServerName = '', gzip = true } = options;
-  if (relayAddress === '' && gatewayCA === '' && gatewayServerName === '') return;
+  const legacy = relayAddress !== '' || gatewayCA !== '' || gatewayServerName !== '';
+  if (options.gatewayURL !== undefined || (key.startsWith('sk-turngate-') && key.includes('.'))) {
+    if (legacy) throw new PairingError('请移除旧的远端连接配置，再填写域名和 Key。');
+    return pairedDestination(options.gatewayURL, key);
+  }
+  // Keep the explicit low-level transport contract for existing clients.
+  if (!legacy) return;
   if (typeof relayAddress !== 'string' || typeof gatewayCA !== 'string' || !isAbsolute(gatewayCA)
     || typeof gatewayServerName !== 'string' || !dnsName(gatewayServerName) || typeof gzip !== 'boolean') {
     throw Error('Remote mode requires relayAddress, gatewayServerName and an absolute gatewayCA file');
@@ -86,15 +128,15 @@ export async function openTransport(
   options: Record<string, unknown>, key: string, adapterKey?: string, codec: Compressor = compressor(),
 ): Promise<Transport> {
   if (!gatewayKey(key) || (adapterKey !== undefined && !gatewayKey(adapterKey))) throw Error('Invalid device key');
-  const remote = await destination(options);
+  const remote = await destination(options, key);
   if (!remote && adapterKey === undefined) return { baseURL, async close() {} };
   const local = new URL(baseURL);
   const target = remote ?? { hostname: local.hostname, port: Number(local.port) };
   const send = remote ? request : localRequest;
   const agentOptions = { keepAlive: true, maxFreeSockets: 8, maxSockets: 32 };
   const agent = remote ? new Agent(agentOptions) : new LocalAgent(agentOptions);
-  const authorization = `Bearer ${key}`;
-  const readAuth = Buffer.from(authorization);
+  const authorization = `Bearer ${deviceToken(key)}`;
+  const readAuth = Buffer.from(`Bearer ${key}`);
   const postAuth = adapterKey ? Buffer.from(`Bearer ${adapterKey}`) : readAuth;
   const active = new Set<AbortController>();
   const compress = remote && options.gzip !== false ? codec : undefined;

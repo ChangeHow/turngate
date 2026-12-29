@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,9 +12,9 @@ const bin = resolve(import.meta.dirname, '../bin');
 const loopback = '127.0.0.1:0';
 const secret = () => randomBytes(32).toString('hex');
 
-function identity(dir, role) {
+function identity(dir, role, name = `${role}.test`) {
   const out = join(dir, role);
-  execFileSync('sh', [resolve(import.meta.dirname, '../deploy/identity.sh'), `${role}.test`, out], { stdio: 'ignore' });
+  execFileSync('sh', [resolve(import.meta.dirname, '../deploy/identity.sh'), name, out], { stdio: 'ignore' });
   return { ca: join(out, 'ca.pem'), cert: join(out, 'server.pem'), key: join(out, 'server.key') };
 }
 
@@ -68,7 +68,7 @@ function run(dir, command, args, env) {
   };
 }
 
-export async function cluster({ production = false, via = address => address, models = {} } = {}) {
+export async function cluster({ production = false, via = address => address, models = {}, paired = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'turngate-'));
   let host, relay, transport, control, data;
   const close = async () => {
@@ -79,11 +79,19 @@ export async function cluster({ production = false, via = address => address, mo
     }
   };
   try {
-    const gateway = identity(dir, 'gateway');
+    const gateway = identity(dir, 'gateway', paired ? 'host.localhost' : 'gateway.test');
     const outer = identity(dir, 'relay');
-    const key = secret();
     const common = { RELAY_KEY: secret() };
     const ledger = join(dir, 'usage.json');
+    const devices = join(dir, 'devices');
+    const manage = (...args) => execFileSync(join(bin, 'turngate-host'), args, {
+      env: { GATEWAY_KEY_DIR: devices, USAGE_FILE: ledger }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
+    }).trim();
+    if (paired) {
+      await mkdir(devices, { mode: 0o700 });
+      await copyFile(gateway.ca, join(devices, 'host-ca.pem'));
+    }
+    const key = paired ? manage('keys', 'issue', 'Laptop') : secret();
     const startRelay = async () => {
       relay = run(dir, 'turngate-relay', [], {
         ...common, RELAY_CERT: outer.cert, RELAY_KEY_FILE: outer.key,
@@ -98,7 +106,8 @@ export async function cluster({ production = false, via = address => address, mo
       host = run(dir, production ? 'turngate-host' : 'fixture-host',
         production ? [] : ['-test.run=^TestFixtureHost$', '-test.timeout=0'], {
           ...common, RELAY_HOST: controlEndpoint, RELAY_CA: outer.ca, RELAY_SERVER_NAME: 'relay.test',
-          GATEWAY_KEYS: keys.join(','), GATEWAY_CERT: gateway.cert, GATEWAY_KEY_FILE: gateway.key,
+          ...(paired ? { GATEWAY_KEY_DIR: devices } : { GATEWAY_KEYS: keys.join(',') }),
+          GATEWAY_CERT: gateway.cert, GATEWAY_KEY_FILE: gateway.key,
           GATEWAY_ADDR: loopback, USAGE_FILE: ledger,
           ...(production ? { DEEPSEEK_MODELS: 'smoke', DEEPSEEK_API_KEY: secret() } : {
             TURNGATE_FIXTURE: '1', GPT_MODELS: models.gpt, GLM_MODELS: models.glm, DEEPSEEK_MODELS: models.deepseek,
@@ -110,10 +119,11 @@ export async function cluster({ production = false, via = address => address, mo
     const controlEndpoint = await via(control);
     const dataEndpoint = await via(data);
     await startHost();
-    const options = { relayAddress: dataEndpoint, gatewayServerName: 'gateway.test', gatewayCA: gateway.ca };
+    const options = paired ? { gatewayURL: dataEndpoint.replace(/^127\.0\.0\.1:/, 'localhost:') }
+      : { relayAddress: dataEndpoint, gatewayServerName: 'gateway.test', gatewayCA: gateway.ca };
     transport = await openTransport(options, key);
     return {
-      dir, key, ledger, options, relayCA: outer.ca, baseURL: transport.baseURL,
+      dir, key, ledger, options, manage, relayCA: outer.ca, baseURL: transport.baseURL,
       get local() { return host.state.host; },
       get upstream() { return host.state.up; },
       metrics: () => relay.metrics(),

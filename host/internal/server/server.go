@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChangeHow/turngate/host/internal/diagnostics"
 	"github.com/hashicorp/yamux"
 )
 
@@ -124,7 +125,7 @@ func (l *link) connect(ctx context.Context, h http.Handler) string {
 		return "control session failed"
 	}
 	defer session.Close()
-	log.Print("relay connected")
+	diagnostics.Log.Print("relay connected")
 	streams, cancel := context.WithCancel(ctx)
 	srv := httpServer(streams, h)
 	// The outer TLS channel authenticates Relay. The inner certificate belongs
@@ -144,7 +145,7 @@ func (l *link) maintain(ctx context.Context, h http.Handler) {
 			return
 		}
 		if reason != last || reason == "relay disconnected" {
-			log.Print(reason)
+			diagnostics.Log.Print(reason)
 			last = reason
 		}
 		select {
@@ -185,7 +186,7 @@ func Run(ctx context.Context, env func(string) string, h http.Handler) error {
 		defer func() { cancel(); <-done }()
 	}
 	srv := httpServer(ctx, h)
-	log.Print("host listening on ", local.Addr())
+	diagnostics.Log.Print("host listening on ", local.Addr())
 	finished := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(finished)

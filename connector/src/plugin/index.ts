@@ -8,14 +8,15 @@ import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '..
 import { catalog, forClient } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { usageReader } from '../usage.js';
-import { openTransport } from '../transport.js';
+import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProviders } from './models.js';
 import { edit, load, type Preferences } from './preferences.js';
 import type { Close, DisplayModel, ModelStatus, PluginContext, Registration, UnknownObject } from '../contracts.js';
 
 export async function setup(ctx: PluginContext, connectTransport: typeof openTransport = openTransport): Promise<Close> {
   const options = ctx.options ?? {};
-  const key = gatewayKey(options.apiKey);
+  let key = gatewayKey(options.apiKey);
+  let warning = key ? '' : '请在 Plugin options 中填写 Gateway domain 和 API Key。';
   // A native key connection is persisted by OpenCode; provider settings are
   // public. Bind only this instance's temporary, POST-only loopback credential.
   const variable = `TURNGATE_LOOPBACK_${randomBytes(16).toString('hex')}`;
@@ -40,8 +41,20 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
   };
   try {
     // Never use the local default after a failed or incomplete remote configuration.
+    if (key && options.gatewayURL === undefined && !options.relayAddress && !options.gatewayCA && !options.gatewayServerName) {
+      key = null;
+      warning = '请在 Plugin options 中填写 Gateway domain。';
+    }
     if (key) {
-      transport = await connectTransport(options, key, adapterKey);
+      try {
+        transport = await connectTransport(options, key, adapterKey);
+      } catch (err) {
+        if (!(err instanceof PairingError)) throw err;
+        warning = err.message;
+        key = null;
+      }
+    }
+    if (transport) {
       track(await ctx.shell.hook('create.before', ({ env }) => {
         // Multiple locations can share the same managed OpenCode process.
         for (const name of Object.keys(env)) if (/^TURNGATE_LOOPBACK_[0-9a-f]{32}$/.test(name)) delete env[name];
@@ -54,7 +67,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     let rows: DisplayModel[] = [];
     let prefs: Preferences = new Map();
     let connected = false;
-    let warning = key ? '' : '请在 Plugin options 中设置设备密钥。';
+    const token = key ? deviceToken(key) : null;
     const root = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
     const dir = root && isAbsolute(root) ? join(root, 'guest-data', 'turngate-connector') : undefined;
     if (dir) {
@@ -84,7 +97,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         return [];
       }
       try {
-        const next = catalog(response.data?.data, key);
+        const next = catalog(response.data?.data, token ?? undefined);
         connected = true;
         warning = '';
         return next;
@@ -100,7 +113,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       const configured = action === 'variants' ? configuredVariants(next, (await ctx.model.list()).data) : variants;
       let saved = prefs;
       if (action === '/edit') {
-        const changed = dir && connected && input && !(key && typeof input.name === 'string' && input.name.includes(key))
+        const changed = dir && connected && input && !(token && typeof input.name === 'string' && input.name.includes(token))
           ? await edit(dir, rows, input) : null;
         if (!changed) return { connected, models: rows, error: '请检查模型、名称和上下文上限。' };
         saved = changed;
@@ -156,7 +169,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     return cleanup;
   } catch {
     await cleanup();
-    throw Error('Turngate initialization failed. Check the device key and remote transport options.');
+    throw Error('Turngate initialization failed. Check Gateway domain and API Key.');
   }
 }
 

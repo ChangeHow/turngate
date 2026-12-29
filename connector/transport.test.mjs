@@ -28,6 +28,17 @@ test('local mode is explicit; incomplete remote options never fall back', async 
   ]) await assert.rejects(openTransport(invalid, key));
 });
 
+test('remote pairing rejects a missing or damaged CA; a local key needs no CA', async () => {
+  const token = `sk-turngate-${randomBytes(32).toString('hex')}`;
+  const damaged = `${token}.bm90LWEtdHJ1c3QtYW5jaG9y`;
+  await assert.rejects(openTransport({ gatewayURL: 'relay.test' }, damaged), error => !error.message.includes(token));
+  await assert.rejects(openTransport({ gatewayURL: 'relay.test' }, token));
+  await assert.rejects(openTransport({ ...options, gatewayURL: 'relay.test' }, token));
+  const local = await openTransport({ gatewayURL: 'local' }, token);
+  assert.equal(local.baseURL, 'http://127.0.0.1:9173/v1');
+  await local.close();
+});
+
 async function fixture(t, handler, gzip = true, adapterKey, codec) {
   const dir = await mkdtemp(join(tmpdir(), 'connector-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
