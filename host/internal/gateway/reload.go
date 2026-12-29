@@ -103,6 +103,7 @@ func (r *routing) keepCatalog(old *routing) {
 	}
 	a, b := old.profile, r.profile
 	keep := map[string]bool{
+		"glm":      a.GLM == b.GLM,
 		"deepseek": a.DeepSeek == b.DeepSeek,
 		"gpt": a.OpenAI == b.OpenAI && a.Codex == b.Codex && a.Legacy == b.Legacy &&
 			a.AccountID == b.AccountID && a.GPTModels == b.GPTModels,

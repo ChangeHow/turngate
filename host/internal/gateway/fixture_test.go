@@ -234,6 +234,8 @@ func TestFixtureHost(t *testing.T) {
 					{"slug":"gpt-internal","visibility":"hide"}]}`)
 			case "/models":
 				io.WriteString(w, `{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}`)
+			case "/api/coding/paas/v4/models":
+				io.WriteString(w, `{"data":[{"id":"glm-5.4"},{"id":"glm-5.3"},{"id":"glm-5.3-flash"}]}`)
 			case "/api/monitor/usage/quota/limit":
 				http.Error(w, "fixture-only quota failure", 503)
 			case "/user/balance":

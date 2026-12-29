@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -35,46 +34,33 @@ var providers = map[string]providerFactory{
 	"deepseek": deepSeek,
 }
 
-// VerifyLogin checks only the selected account, without a model POST. Reuse
-// the same endpoints, authorization headers and quota parsers as the Host.
-func VerifyLogin(vendor string, env func(string) string) error {
+// VerifyLogin returns the initial GPT catalog without a model POST.
+func VerifyLogin(vendor string, env func(string) string) (string, error) {
 	factory, ok := providers[vendor]
 	if !ok {
-		return errors.New("unknown provider")
+		return "", errors.New("unknown provider")
 	}
 	p := factory(env)
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
 	if p.allowance != nil {
 		if len(p.allowance(context.Background(), client)) == 0 {
 			if vendor == "gpt" {
-				return errors.New("未能核验该工作区的 Codex 订阅额度，请检查账号、套餐和网络。未切换到按量 API")
+				return "", errors.New("未能核验该工作区的 Codex 订阅额度，请检查账号、套餐和网络。未切换到按量 API")
 			}
-			return errors.New("无法读取该账号的额度，请检查凭据、套餐和网络")
+			return "", errors.New("无法读取该账号的额度，请检查凭据、套餐和网络")
 		}
-		return nil
+		if vendor != "gpt" {
+			return "", nil
+		}
 	}
 	if vendor != "gpt" || p.credential == "" {
-		return errors.New("missing provider credentials")
+		return "", errors.New("missing provider credentials")
 	}
 	ids := modelIDs(context.Background(), client, vendor, p)
-	if ids == nil {
-		return errors.New("无法读取 OpenAI 模型列表，请检查 API Key 和读取模型的权限")
+	if len(ids) == 0 {
+		return "", errors.New("未读取到可用的 GPT 模型，请检查账号权限和网络后重新登录。原配置保持不变")
 	}
-	for _, id := range strings.Split(env("GPT_MODELS"), ",") {
-		if !slices.Contains(ids, id) {
-			return errors.New("所选模型未出现在此 OpenAI 账号的模型列表中")
-		}
-	}
-	return nil
-}
-
-func CodexModels(env func(string) string) string {
-	p := openAI(env)
-	if p.authorize == nil {
-		return ""
-	}
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
-	return strings.Join(modelIDs(context.Background(), client, "gpt", p), ",")
+	return strings.Join(ids, ","), nil
 }
 
 type route struct {

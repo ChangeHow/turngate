@@ -71,9 +71,7 @@ func (g *gateway) refreshCatalog(parent context.Context, current *routing, deadl
 	}
 	plans := map[string]plan{}
 	for _, r := range current.models {
-		if r.Vendor == "gpt" || r.Vendor == "deepseek" {
-			plans[r.Vendor] = r.adapter
-		}
+		plans[r.Vendor] = r.adapter
 	}
 	type result struct {
 		vendor string
@@ -123,6 +121,7 @@ var (
 	responsesFamily = regexp.MustCompile(`^(gpt-(4o|4\.|[5-9]|[1-9][0-9])|o[1-9])`)
 	otherAPI        = regexp.MustCompile(`-(audio|realtime|transcribe|tts|search|image)(-|$)`)
 	deepSeekID      = regexp.MustCompile(`^deepseek-[a-zA-Z0-9][a-zA-Z0-9._-]{0,118}$`)
+	glmID           = regexp.MustCompile(`^glm-[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
 // Login only needs the IDs. Limits are refreshed with the account catalog.
@@ -150,6 +149,10 @@ func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p pla
 		endpoint = "https://api.openai.com/v1/models"
 	case vendor == "deepseek":
 		endpoint = "https://api.deepseek.com/models"
+	case vendor == "glm":
+		// Use the same billing surface as generation, never the general API
+		// catalog for a Coding Plan subscription.
+		endpoint = strings.TrimSuffix(p.endpoint, "/chat/completions") + "/models"
 	default:
 		return nil
 	}
@@ -196,6 +199,10 @@ func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p pla
 		}
 		if vendor == "gpt" {
 			if accounts.ValidateModels(id) != nil || !codex && (!responsesFamily.MatchString(id) || otherAPI.MatchString(id)) {
+				return
+			}
+		} else if vendor == "glm" {
+			if !glmID.MatchString(id) {
 				return
 			}
 		} else if !deepSeekID.MatchString(id) {

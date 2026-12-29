@@ -79,6 +79,34 @@ func TestCatalogWaiterHonorsDeadline(t *testing.T) {
 	}
 }
 
+func TestCodingCatalogTracksNewModels(t *testing.T) {
+	g := managedCatalogHost(t, "coding-catalog", accounts.Profile{GLM: "fixture-coding-key"})
+	body := `{"data":[{"id":"glm-future"},{"id":"glm-future"},{"id":"glm-voice","output_modalities":["audio"]},{"id":"deepseek-other"}]}`
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		if r.Method != "GET" || r.URL.String() != "https://open.bigmodel.cn/api/coding/paas/v4/models" || r.Header.Get("Authorization") != "Bearer fixture-coding-key" {
+			t.Error("unexpected Coding Plan request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
+	})
+	check := func(want string, stale bool) {
+		t.Helper()
+		g.active.Load().discovery.next = time.Time{}
+		w := callGateway(g, "/v1/models", benchKey, "")
+		var list modelList
+		if json.Unmarshal(w.Body.Bytes(), &list) != nil || slices.Contains(list.Stale, "glm") != stale ||
+			(want == "" && len(list.Data) != 0) || (want != "" && (len(list.Data) != 1 || list.Data[0].ID != want || list.Data[0].Path != "/chat/completions")) {
+			t.Fatalf("unexpected GLM catalog: %s", w.Body.String())
+		}
+	}
+	check("glm-future", false)
+	body = `{"error":"unavailable"}`
+	check("glm-future", true)
+	body = `{"data":[]}`
+	check("", false)
+	body = `{"data":[{"id":"glm-next"}]}`
+	check("glm-next", false)
+}
+
 func TestDiscoveryDuringAccountChange(t *testing.T) {
 	const service = "catalog-reload"
 	old := accounts.Profile{DeepSeek: "old-deepseek-key"}
@@ -99,6 +127,8 @@ func TestDiscoveryDuringAccountChange(t *testing.T) {
 			if r.Method == "POST" {
 				body = `{"usage":{"prompt_tokens":2,"completion_tokens":1}}`
 			}
+		case "Bearer " + next.GLM:
+			body = `{"data":[{"id":"glm-5.4"}]}`
 		default:
 			t.Error("unexpected catalog authorization")
 		}

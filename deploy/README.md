@@ -89,7 +89,7 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 ### 托管模型目录
 
 - GPT 使用当前计费方式对应的目录。Codex 只发布可见的基础模型和已知的常规输入上限；OpenAI API 从该账号的模型列表中筛选适用 Responses 的文本模型。登录时保存的 GPT 模型用作初始目录。Connector 根据 OpenCode 模板另列 [Fast 和 Ultrafast](../connector/README.md#模型族与推理档位)，无需在 Host 填写带速度后缀的 ID。
-- 国内智谱 [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/faq.md) 使用 `glm-5.4`、`glm-5.3`、`glm-5.3-flash`。DeepSeek 按量 API 从[模型列表](https://api-docs.deepseek.com/api/list-models/)读取，以 `deepseek-flash` 作为初始模型。
+- 国内智谱 [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/faq.md) 从套餐入口 `/api/coding/paas/v4/models` 读取目录。若该入口不可用且尚无成功记录，暂用 `glm-5.4`、`glm-5.3`、`glm-5.3-flash`。DeepSeek 按量 API 从[模型列表](https://api-docs.deepseek.com/api/list-models/)读取，以 `deepseek-flash` 作为初始模型。
 - Host 收到模型发现请求时并行查询动态目录，最多等待 5 秒，结果复用 30 秒。账号切换后可立即刷新。某家查询失败时沿用该账号最近的目录，首次读取失败时使用初始模型。若厂商明确返回空列表，撤下该厂商的模型。自行部署的 `*_MODELS` 仍是白名单。
 
 ### GPT 登录
@@ -97,11 +97,11 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 在厂商菜单选择 GPT，或运行 `turngate auth login gpt`，可以选择两种方式：
 
 - **Codex Legacy · 设备码登录**（默认）：使用 ChatGPT 订阅。也可在交互式 SSH 终端运行 `turngate auth login gpt --headless`，直接进入此模式。Host 不打开浏览器，也不监听回调端口。
-- **OpenAI API Key · 按量计费**：输入模型 ID（多个用英文逗号分隔）和 API Key，CLI 用 OpenAI 模型列表验证权限。此模式不提供 ChatGPT 订阅额度。
+- **OpenAI API Key · 按量计费**：只需输入 API Key，CLI 自动读取可用的 Responses 模型。此模式不提供 ChatGPT 订阅额度。
 
 使用 Legacy 时，保持 SSH 窗口打开，在手机或另一台电脑访问终端显示的 [Codex 授权页](https://auth.openai.com/codex/device)，输入一次性设备码并确认工作区。仅使用自己发起的设备码，请勿分享。CLI 最多等待 15 分钟，按 `Ctrl+C` 可取消。如果设备码登录不可用，请检查 ChatGPT 安全设置及工作区策略。
 
-授权后 CLI 自动读取账户 ID、核验该工作区的订阅额度，并获取模型目录。额度核验失败会保留原配置；未能获取可用目录时需手填初始模型 ID。启用后，Host 使用同一份授权请求模型和额度，并在令牌临近过期时按需续期。授权失效时重新登录，不会自动切换到按量 API。
+授权后 CLI 自动读取账户 ID、核验该工作区的订阅额度，并获取模型目录。额度核验失败或无法获取可用目录时保留原配置。启用后，Host 使用同一份授权请求模型和额度，并在令牌临近过期时按需续期。授权失效时重新登录，不会自动切换到按量 API。
 
 ### 自行部署
 

@@ -58,6 +58,19 @@ func ValidateModels(ids string) error {
 }
 
 func (p Profile) Validate() error {
+	if err := p.ValidateCredentials(); err != nil {
+		return err
+	}
+	if p.OpenAI != "" || p.Codex != "" || p.Legacy != "" || p.GPTModels != "" {
+		if p.OpenAI == "" && p.Codex == "" && p.Legacy == "" || ValidateModels(p.GPTModels) != nil {
+			return errors.New("请检查 OpenAI 模型和凭据")
+		}
+	}
+	return nil
+}
+
+// Validate credentials before fetching the first catalog for a new login.
+func (p Profile) ValidateCredentials() error {
 	if p.GLM == "" && p.DeepSeek == "" && p.OpenAI == "" && p.Codex == "" && p.Legacy == "" {
 		return errors.New("未配置厂商账号")
 	}
@@ -70,11 +83,6 @@ func (p Profile) Validate() error {
 	codex := p.Codex != "" || p.Legacy != ""
 	if p.OpenAI != "" && codex || p.AccountID != "" && (!codex || !account.MatchString(p.AccountID) || devicekey.Reserved(p.AccountID)) {
 		return errors.New("请检查 OpenAI 登录方式和账户 ID")
-	}
-	if p.OpenAI != "" || codex || p.GPTModels != "" {
-		if p.OpenAI == "" && !codex || ValidateModels(p.GPTModels) != nil {
-			return errors.New("请检查 OpenAI 模型和凭据")
-		}
 	}
 	seen := map[string]bool{}
 	for _, value := range []string{p.GLM, p.DeepSeek, p.OpenAI, p.Codex} {
@@ -110,8 +118,7 @@ func (p Profile) CheckRegistration(service string, extra ...string) error {
 	return nil
 }
 
-// Env supplies the managed credentials and initial routes. All domestic GLM
-// Coding Plan tiers share the same supported models. Never mix in ambient keys.
+// Initial routes are used only until discovery succeeds. Never mix in ambient keys.
 func (p Profile) Env(fallback func(string) string) func(string) string {
 	values := map[string]string{
 		"GLM_API_KEY": p.GLM, "GLM_MODELS": "glm-5.4,glm-5.3,glm-5.3-flash", "GLM_PLAN": "coding",

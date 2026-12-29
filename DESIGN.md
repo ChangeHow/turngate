@@ -57,7 +57,7 @@ Host 在认证过的模型发现响应中声明支持的编码。远端默认对
 
 托管 Host 通过 `SIGUSR2` [热加载账号](host/internal/gateway/reload.go)。CLI 使用临时设备密钥从回环入口核对版本、加载次数和初始模型，完成后吊销密钥。新配置验证通过后原子替换路由，保留监听、Relay 连接、设备鉴权、账本和诊断。已经提交的生成请求继续结算。若切换失败，CLI 尝试恢复钥匙串并核对运行中的版本。只有从旧试用启动器首次迁移时需要核对落盘状态和重启。
 
-[模型发现](host/internal/gateway/discovery.go)按账号并行读取 Codex 或 OpenAI API 和 DeepSeek 的目录，GLM 使用 Coding Plan 支持的模型。每次更新同时发布选择器目录和请求路由。某一厂商读取失败时保留该账号已有路由，并在响应中标记 `stale`。切换账号时保留未变更厂商的目录，迟到的旧目录不能覆盖新路由。自行部署时保留显式 `*_MODELS` 白名单。
+[模型发现](host/internal/gateway/discovery.go)按账号并行读取 Codex 或 OpenAI API、GLM Coding Plan 和 DeepSeek 的目录。每次更新同时发布选择器目录和请求路由。某一厂商读取失败时保留该账号已有路由，并在响应中标记 `stale`。切换账号时保留未变更厂商的目录，迟到的旧目录不能覆盖新路由。自行部署时保留显式 `*_MODELS` 白名单。
 
 GPT 订阅采用 [Codex 设备码授权](https://github.com/openai/codex/blob/main/codex-rs/login/src/device_code_auth.rs)。CLI 在授权后用同一工作区的令牌读取订阅额度，核验成功后才允许保存。Legacy 令牌单独存入钥匙串，正式配置和待启用配置按引用读取。更新其他厂商时两者共享同一份续期记录，重新登录 GPT 时创建独立记录。Host 合并并发续期，写回新令牌后再提交请求，不重放模型 POST。替换授权时先等待旧授权正在进行的续期结束，再停用旧来源。CLI 仅删除正式和待启用配置均不再引用的授权。
 

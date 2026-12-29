@@ -190,13 +190,8 @@ func (i installation) login(p *accounts.Profile, opts loginOptions, grant *accou
 			}
 			return i.loginLegacy(p, grant)
 		}
-		if p.OpenAI == "" {
-			p.GPTModels = ""
-		}
+		p.GPTModels = ""
 		p.OpenAI, p.Codex, p.Legacy, p.AccountID = "", "", "", ""
-		if err := promptModels(p); err != nil {
-			return err
-		}
 		title, target = "OpenAI · API Key", &p.OpenAI
 	default:
 		return errors.New("请选择 glm、deepseek 或 gpt")
@@ -208,7 +203,7 @@ func (i installation) login(p *accounts.Profile, opts loginOptions, grant *accou
 		return err
 	}
 	*target = value
-	if err := p.Validate(); err != nil {
+	if err := p.ValidateCredentials(); err != nil {
 		return err
 	}
 	if err := p.CheckLegacy(i.Label); err != nil {
@@ -220,12 +215,14 @@ func (i installation) login(p *accounts.Profile, opts loginOptions, grant *accou
 		}
 	}
 	fmt.Fprintln(os.Stderr, "正在验证账号…")
-	return gateway.VerifyLogin(id, p.Env(os.Getenv))
-}
-
-func promptModels(p *accounts.Profile) error {
-	return huh.NewInput().Title("GPT 模型 ID").Description("填写账号可用的模型，多个用英文逗号分隔。").
-		Value(&p.GPTModels).Validate(accounts.ValidateModels).Run()
+	models, err := gateway.VerifyLogin(id, p.Env(os.Getenv))
+	if err != nil {
+		return err
+	}
+	if id == "gpt" {
+		p.GPTModels = models
+	}
+	return p.Validate()
 }
 
 func (i installation) loginLegacy(p *accounts.Profile, grant *accounts.LegacyLogin) error {
@@ -245,17 +242,11 @@ func (i installation) loginLegacy(p *accounts.Profile, grant *accounts.LegacyLog
 	}
 	fmt.Fprintln(os.Stderr, "正在核验 Codex 订阅额度…")
 	env := accounts.Profile{Codex: login.Access, AccountID: login.AccountID}.Env(os.Getenv)
-	if err := gateway.VerifyLogin("gpt", env); err != nil {
+	models, err := gateway.VerifyLogin("gpt", env)
+	if err != nil {
 		return err
 	}
-	if models := gateway.CodexModels(env); models != "" {
-		p.GPTModels = models
-	} else {
-		fmt.Fprintln(os.Stderr, "已核验订阅额度，未能自动获取模型目录。")
-		if err := promptModels(p); err != nil {
-			return err
-		}
-	}
+	p.GPTModels = models
 	if err := p.Validate(); err != nil {
 		return err
 	}
