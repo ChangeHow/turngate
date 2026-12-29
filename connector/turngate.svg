@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none" stroke="currentColor"
+     stroke-width="4.3" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    @media (max-width: 22px) {
+      svg { stroke-width: 6 }
+      .detail { display: none }
+    }
+  </style>
+  <path d="M88.5 55.5C87 37 85 17 73 6C75 21 71 33 83 43"/>
+  <path d="M60 50A20 20 0 1 1 53 59.8M52 66C67 78 92 74 76 53Q72 48 68 46.5"/>
+  <path d="M67.5 61C46 43 19 31 3.5 29C11 51 29 54 51 54M30 37Q29 45 31 52"/>
+  <circle cx="70" cy="63" r="3.3"/>
+  <path class="detail" stroke-width="3.3" d="M16 32Q17 41 21 48M44 43Q42 48 42 53.5M82.5 22L77.5 34"/>
+</svg>

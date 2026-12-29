@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Turngate</title>
+  <link rel="stylesheet" href="./app.css">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <header><span class="logo" aria-hidden="true"></span><h1>Turngate</h1></header>
+    <p id="message" role="status">正在读取模型…</p>
+    <div id="summary" hidden>
+      <section aria-labelledby="activity-title">
+        <div class="line"><div class="section-title"><h2 id="activity-title">每日调用</h2></div><small id="activity-total"></small></div>
+        <div id="calendar"></div>
+      </section>
+      <section aria-labelledby="usage-title">
+        <div class="line"><div class="section-title"><h2 id="usage-title">Usage</h2></div><small id="plan"></small></div>
+        <div id="usage"></div>
+      </section>
+    </div>
+    <div class="line model-heading"><div class="section-title"><h2>可用模型 <small id="count"></small></h2><div id="actions"></div></div><div id="bulk" hidden></div></div>
+    <div id="models" hidden>
+      <div id="list"></div>
+    </div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

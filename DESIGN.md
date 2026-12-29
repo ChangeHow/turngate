@@ -1,0 +1,88 @@
+# 组件边界
+
+Turngate 以家中 Host 为唯一模型调用出口。设备和家中主机在同一台机器时走回环 HTTP；其他设备通过自有 Relay 建立到 Host 的 TLS 连接。两种入口共用同一套路由、鉴权和账本。
+
+```text
+设备                              自有服务器                       家中
+OpenCode 原生适配器
+  │ 临时令牌，限模型 POST
+  ▼
+Connector ── TCP 数据端 ─────────→ Relay ←── TLS 1.3 + yamux ─── Host
+  └────────────────── 设备密钥和模型 API 只在内层 TLS 传递 ────────┘  │
+                                                                   ├─ HTTPS → 固定厂商端点
+                                                                   └─ 按日期和厂商汇总的 JSON
+```
+
+## Connector
+
+`connector/src/plugin/` 管理 OpenCode V2 插件生命周期、模型发现、本机偏好和禁止重试。`transport.ts` 管理回环监听、凭据替换、连接池、TLS 和取消。`usage.ts` 把 Host 的额度及账本投影到扩展页和原生 Usage。`service.ts` 通过私有 IPC 转发两处界面的请求，不代理模型调用。
+
+设备密钥由 OpenChamber 的 secret option 交付给插件。原生适配器只收到临时环境变量名，变量里的随机令牌只可在该插件实例的回环端口提交模型请求。上送时 Connector 将它替换为设备密钥。这样可以避开会写入 OpenCode 数据库的原生 key 连接和会在 Provider API 中回显的明文设置。插件卸载后令牌和监听一起失效。
+
+每个工作区独立注册套接字，关闭工作区只移除自身登记。Service 优先访问最近的登记，仅在文件或监听已消失时尝试其他工作区。IPC 登记中只有套接字路径，权限 `0600`。同一设备上的模型别名、上下文上限和隐藏设置保存在私有 `models.json`，原子替换后由各工作区监听并重新加载。同一用户下的受信任宿主进程及其插件属于本机信任范围。
+
+扩展页、热力图和原生 Usage 共享同一插件实例内进行中的读取，完成后即释放。热力图只请求账本。套餐和余额由厂商查询提供，和本地计量分开降级。隐藏模型只影响选择器，历史调用仍计入总数。
+
+### 客户端兼容层
+
+Host 保持一份 `{id, vendor, path}` 目录，客户端差异集中在 Connector 的 [compat/](connector/src/compat/)：
+
+1. [catalog()](connector/src/compat/catalog.ts) 校验厂商和协议的组合、模型 ID、重复项及配对密钥泄漏，按厂商分组。`forClient()` 根据 `ClientAdapter` 声明的原生协议筛选分组。缺少对应协议时跳过该组，不转换模型请求。
+2. [openCode()](connector/src/compat/opencode.ts) 为各组生成 OpenCode Provider、原生适配器设置、模型能力和推理档位。[registerProviders()](connector/src/plugin/models.ts) 最后应用本机显示名称、上下文上限和隐藏设置，绑定临时认证。OpenChamber 和 CLI 连接同一 Server 时复用这套注册。
+3. OpenCode 2.6.4 先运行外部插件，再合并用户配置。首次注册可从未启用的内置模板读取能力。收到 `model.updated` 后，插件从已合并的活动目录中提取同厂商、同模型 ID 的推理选项。只比较允许的字段，忽略 Turngate 自身发布的模型，避免重载循环。档位缓存只在当前插件实例的内存中保留。
+
+后续接入新客户端时，在 `compat/` 内为它支持的协议实现配置生成，客户端入口负责加载和认证。目前只有 OpenCode 适配器，Host 和 Relay 不按客户端分支。具体字段和回退规则见 [Connector 使用说明](connector/README.md#模型族与推理档位)。
+
+### 逐请求压缩
+
+`compression.ts` 按需启动并复用随扩展打包的 `turngate-compress`。该 Go 程序仅通过私有标准输入、输出接收和返回带编号的帧，启动时传入空环境。它不读取鉴权头，不监听端口，不写入请求内容。每个请求单独创建编码器，单帧单线程，最多并行处理四个请求，结果按编号交付。取消时丢弃该帧的回复，其余帧仍可完成。
+
+Host 在认证过的模型发现响应中声明支持的编码。远端默认对至少 1 KiB 的原文尝试压缩。协商到 zstd 时，小于 128 KiB 用 `SpeedFastest`，从 128 KiB 起用 `SpeedBetterCompression`。两档均启用 `WithAllLitEntropyCompression(true)` 和 `WithLowerEncoderMem(true)`，窗口取能覆盖本次请求的最小 2 的幂，最大 32 MiB。这样可以匹配同一请求中相隔较远的重复工具结果。
+
+旧 Host 使用 Go gzip 3。若结果超过原文的 90%，再尝试仅用 Huffman 编码，缓解随机 Base64 退化为未压缩块的问题。所有编码只采用更小的结果。进程不可用或压缩超时（10 秒）时，仍有效的请求可以原文发出一次；已发出的模型 POST 不会换编码重试。详见[线上协议](protocol/README.md#请求体编码)和[压缩取舍](bench/README.md#压缩配置)。
+
+## Relay
+
+`relay/` 是独立 Go 模块，唯一第三方依赖是 yamux。控制端校验 Host 的注册凭据，数据端将 TCP 连接与已注册 Host 上的独立流一一配对。没有可由客户端指定的目的地址。Relay 可以看到流量方向、时间、字节数、TLS 握手元数据和连接端点；不掌握设备密钥、Host 私钥、厂商账号或模型用量。
+
+每个 Relay 实例只服务一个当前 Host，最多 16 条控制连接、256 条数据连接。注册成功的新 Host 取代旧连接。断开时关闭相关数据流，Host 间隔 2 秒重新连接，后续请求使用新连接。信号 `SIGUSR1` 输出五个传输数字，含义见[协议](protocol/README.md)。Relay 没有 HTTP 管理面或用量存储。
+
+## Host
+
+`host/internal/server/` 处理回环 HTTP、主动建连、证书校验、连接复用和停机。`gateway/` 接收设备请求，鉴权后按路径和模型 ID 精确匹配，调用套餐适配器。一次模型请求最多提交一次。客户端取消、Relay 断开或 Host 停机时，尽快取消厂商请求并结算已有观测。
+
+跨端只依赖[线上契约](protocol/README.md)。生产模块不导入其他应用的代码。合成上游通过 Go 测试二进制注入，生产 Host 不提供自定义目标地址、调试转发或读取对话的接口。
+
+# 增加套餐
+
+1. 在 [plans.go](host/internal/gateway/plans.go) 注册工厂。配置决定凭据、模型、原生协议、固定 HTTPS 端点和必要的请求字段。相同厂商的不同计费方式在工厂内选择。每个设备只能选择 Host 公布的模型。
+2. 需要额度时，在 [quota.go](host/internal/gateway/quota.go) 增加解析器。百分比窗口和货币余额分别保留单位、重置时间和十进制精度。额度按厂商去重、并行查询，共享 6 秒超时；一家失败不阻塞其余结果。
+3. 标准 Responses 或 Chat Completions 复用 [usage.go](host/internal/gateway/usage.go) 的解析器。新用量字段由 `plan.observe` 映射为单次调用快照。适配器不写账本。
+4. 用合成上游覆盖鉴权、工具调用、失败、取消、用量及额度。新增厂商还需在 Connector 注册名称和原生适配器；同一厂商的套餐切换由 Host 处理。[第四家模拟套餐](host/internal/gateway/plans_test.go) 演示了自定义用量解析。
+
+GPT 的两种凭据都强制 `store:false`。按 [OpenAI 的数据控制说明](https://developers.openai.com/api/docs/guides/your-data#v1responses)，Responses 默认可保留应用状态，后台任务还存在临时存储。因此这里限制为前台、无托管会话的请求。该设置不改变厂商的滥用监测、缓存等独立政策，也不会删除 OpenCode 保存的会话历史。
+
+# 套餐使用边界
+
+- 智谱的[使用须知](https://docs.bigmodel.cn/cn/coding-plan/usage-notes.md)将 GLM Coding Plan 限定于本人和[指定工具与产品环境](https://docs.bigmodel.cn/cn/coding-plan/tool/others.md)，名单包含 OpenCode。[订阅协议](https://docs.bigmodel.cn/cn/terms/subscription-agreement.md)禁止通过聚合转发等方式向第三方提供服务。现有材料未明确说明本人通过自建网关使用 OpenCode 的情形。接入订阅前应先确认适用范围。
+- [OpenAI 的 Codex 认证说明](https://developers.openai.com/codex/auth/)介绍了 ChatGPT 登录和 API key 两种方式。Turngate 的订阅适配器需要手动更新访问令牌，尚未核实订阅后端对本接入方式的支持。切换到按量 API 需要主动配置，可能产生独立费用。
+
+# 统计一致性
+
+- 计数边界是 Host 发起厂商模型请求。鉴权失败、未知模型及无效请求在本地结束，不计调用。厂商拒绝、网络错误或中断计一次失败。失败与用量可以同时存在。
+- HTTP 200 也可能包含失败。[智谱](https://docs.bigmodel.cn/api-reference/模型-api/对话补全.md)和 [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion) 用 `finish_reason` 报告停止原因。Host 将厂商明确报告的中断记入 `Interrupted` 和 `Failures`，内容拦截和超出上下文只记入 `Failures`。即使后面还有独立用量帧和 `[DONE]`，也保留该结果。
+- 流式响应先按收到的字节写回并刷新，再观察完整 SSE 事件。Chat 的重复用量快照相互替换；Responses 只接受终态用量。缺少输入或输出时不补零冒充已测量。`Bytes` 是设备发送的解压后请求体大小，和 VPS 账单口径不同。
+- 仅 Host 统计核心按结算日和厂商写入。单进程内串行合并、写同目录私有临时文件、同步文件、原子替换并同步目录。启动遇到不兼容字段或异常计数时停止，保留原文件。未确认写入时标记 `unsaved`；进程崩溃、强制断电或多实例同时写入没有跨进程恰好一次保证。
+- 一个 Session 可包含多次模型调用和工具回合。重连不依赖 Relay 保存会话，不重播中断的 POST。若厂商已处理请求但未返回完整用量，无法还原其实际扣费。
+
+# 验证边界
+
+本机成本、共享带宽模拟、三机公网传输和真实宿主联测分开记录。样本、结果、重现命令及未验证项见[性能与验收](bench/README.md)。
+
+# 外部资料
+
+- [OpenAI API 数据控制](https://developers.openai.com/api/docs/guides/your-data)：Responses 的应用状态、后台任务和数据保留限制。
+- [OpenCode V2 Server 插件](https://opencode.ai/docs/build/plugins/server)：未激活的模型模板、模型注册、连接作用域、重试和 Shell 钩子。
+- [智谱套餐使用须知](https://docs.bigmodel.cn/cn/coding-plan/usage-notes.md)、[支持工具](https://docs.bigmodel.cn/cn/coding-plan/tool/others.md)与[订阅协议](https://docs.bigmodel.cn/cn/terms/subscription-agreement.md)：个人使用、工具范围及第三方服务限制。
+- [Codex 认证](https://developers.openai.com/codex/auth/)：登录方式和凭据使用范围。
+- [智谱对话补全](https://docs.bigmodel.cn/api-reference/模型-api/对话补全.md)与 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion)：结束原因和用量字段。

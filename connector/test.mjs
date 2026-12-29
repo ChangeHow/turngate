@@ -1,0 +1,786 @@
+import assert from 'node:assert/strict';
+import { EventEmitter, on, once } from 'node:events';
+import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import plugin from './dist/plugin/index.js';
+import { baseURL, gatewayKey, getJSON, quotaProvider } from './dist/gateway.js';
+import { catalog, forClient } from './dist/compat/catalog.js';
+import { openCode } from './dist/compat/opencode.js';
+import { registerProviders } from './dist/plugin/models.js';
+import { activity, readNativeUsage, readUsage, usageReader } from './dist/usage.js';
+import { call, listen } from './dist/bridge.js';
+import { startService } from './dist/service.js';
+
+const key = 'synthetic-device-key-01234567890123456789';
+const routes = [
+  { id: 'gpt-test', vendor: 'gpt', path: '/responses' },
+  { id: 'glm-test', vendor: 'glm', path: '/chat/completions' },
+  { id: 'deepseek-test', vendor: 'deepseek', path: '/chat/completions' },
+];
+const quota = {
+  gpt: { status: 'ok', windows: [{ name: '5h', usedPercent: 10, resetAt: 1700000000000 }, { name: 'weekly', usedPercent: 20 }] },
+  glm: { status: 'unavailable' },
+  deepseek: { status: 'ok', windows: [{ name: 'CNY', balance: '10.00' }] },
+};
+const usage = {
+  today: '2026-12-29',
+  days: { '2026-12-28': { gpt: { Calls: 999 } }, '2026-12-29': {
+    gpt: { Calls: 3, Failures: 1, Measured: 2, Input: 100, Output: 20, Cached: 30, Bytes: 456 },
+  } },
+};
+const signal = () => new AbortController().signal;
+const fixtureFetch = (overrides = {}, observed = [], targetURL = baseURL) => async (url, options) => {
+  observed.push({ url, options });
+  const value = overrides[url.slice(targetURL.length)] ?? ({ '/models': { data: routes }, '/quota': quota, '/usage': usage })[url.slice(targetURL.length)];
+  if (value instanceof Error) throw value;
+  return value instanceof Response ? value : Response.json(value);
+};
+const temp = () => mkdtemp(join(process.env.TMPDIR || tmpdir(), 'turngate-test-'));
+
+test('fixed local URL, valid paired key, bounded GETs and no redirects', async () => {
+  assert.equal(gatewayKey(key), key);
+  for (const value of ['', 'short', `${key} `, `${key}\n`, `${key}\0`]) assert.equal(gatewayKey(value), null);
+  const observed = [];
+  assert.deepEqual(await getJSON('/models', key, signal(), fixtureFetch({}, observed)), { data: { data: routes } });
+  assert.equal(observed[0].url, 'http://127.0.0.1:9173/v1/models');
+  assert.equal(observed[0].options.headers.authorization, `Bearer ${key}`);
+  assert.equal(observed[0].options.redirect, 'error');
+  assert.equal(observed[0].options.method, undefined);
+  assert.ok(observed[0].options.signal instanceof AbortSignal);
+  assert.deepEqual(await getJSON('/models', key, signal(), async () => new Response('raw private upstream failure', { status: 401 })), { status: 401 });
+  assert.deepEqual(await getJSON('/models', key, signal(), async () => { throw Error('secret upstream detail'); }), { status: 0 });
+  const cancelled = new AbortController();
+  cancelled.abort();
+  let attempts = 0;
+  assert.deepEqual(await getJSON('/models', key, cancelled.signal, async (_, options) => {
+    attempts++;
+    assert.equal(options.signal.aborted, true);
+    throw options.signal.reason;
+  }), { status: 0 });
+  assert.equal(attempts, 1);
+});
+
+test('registration reads inactive templates and only forwards supported reasoning controls', async t => {
+  const template = {
+    id: 'gpt-test', modelID: 'gpt-test', providerID: 'openai', name: 'GPT fixture', family: 'fixture-family', time: { released: 1 },
+    limit: { context: 100000, output: 16000 }, capabilities: { tools: true, input: ['text', 'image'], output: ['text'] },
+    settings: { apiKey: 'NEVER_COPY', baseURL: 'https://not-the-gateway.invalid' },
+    headers: { authorization: 'NEVER_COPY' }, body: { metadata: 'NEVER_COPY' },
+    experimental: { defaultVariant: 'high', speed: { base: 'NEVER_COPY' } },
+    variants: [
+      { id: 'high', settings: { apiKey: 'NEVER_COPY', reasoningEffort: 'high', reasoningSummary: 'auto',
+        include: ['reasoning.encrypted_content', 'NEVER_COPY'], store: true },
+        headers: { authorization: 'NEVER_COPY' }, body: { model: 'NEVER_COPY' } },
+      { id: 'custom', body: { apiKey: 'NEVER_COPY' } },
+      { id: 'deep', settings: { reasoningEffort: 'high', reasoningSummary: 'detailed', baseURL: 'NEVER_COPY' } },
+      { id: 'invalid', settings: { reasoningEffort: 'NEVER_COPY' } },
+      { id: 'low', settings: { reasoningEffort: 'low' } },
+    ],
+  };
+  const { ctx, transforms } = transportContext();
+  const events = new EventEmitter();
+  let resolved = [], reloads = 0;
+  ctx.event.subscribe = async function* ({ types: [type], signal }) {
+    for await (const [done] of on(events, type, { signal })) {
+      yield { type };
+      done();
+    }
+  };
+  ctx.model.list = async () => ({ data: resolved });
+  ctx.provider.reload = async () => { reloads++; };
+  const notify = () => new Promise(done => assert.ok(events.emit('model.updated', done)));
+  t.mock.method(globalThis, 'fetch', fixtureFetch());
+  const dir = await temp();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const previous = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = previous;
+  });
+  t.after(await plugin.setup(ctx, async () => ({ baseURL, async close() {} })));
+  const catalog = new Map([[template.id, template]]);
+  function register() {
+    const providers = [];
+    transforms[0]({ get: id => id === 'openai' ? { models: catalog } : undefined, add: p => providers.push(p) });
+    return providers;
+  }
+  const providers = register();
+  assert.deepEqual(providers.map(p => p.info.id), ['turngate-gpt', 'turngate-glm', 'turngate-deepseek']);
+  assert.deepEqual(providers.map(p => p.info.package), [
+    '@opencode/ai/providers/openai/responses',
+    '@opencode/ai/providers/openai-compatible',
+    '@opencode/ai/providers/openai-compatible',
+  ]);
+  assert.ok(providers.every(p => p.info.settings.baseURL === baseURL));
+  assert.ok(providers.every(p => p.info.settings.transport === 'http' && p.info.settings.encoding === 'none'));
+  assert.equal(providers[0].models[0].modelID, 'gpt-test');
+  assert.equal(providers[0].models[0].limit.context, 100000);
+  assert.deepEqual(providers[0].models[0].capabilities.input, ['text', 'image']);
+  assert.equal(providers[0].models[0].family, 'fixture-family');
+  assert.deepEqual(providers[0].models[0].experimental, { defaultVariant: 'high' });
+  assert.deepEqual(providers[0].models[0].variants, [
+    { id: 'high', settings: { reasoningEffort: 'high', reasoningSummary: 'auto', include: ['reasoning.encrypted_content'] } },
+    { id: 'deep', settings: { reasoningEffort: 'high', reasoningSummary: 'detailed' } },
+    { id: 'low', settings: { reasoningEffort: 'low' } },
+  ]);
+  for (const { models } of providers.slice(1)) {
+    assert.equal(models[0].limit.context, 32768);
+    assert.deepEqual(models[0].compatibility, { reasoningField: 'reasoning_content', maxTokensField: 'max_tokens' });
+  }
+  assert.equal(JSON.stringify(providers).includes('NEVER_COPY'), false);
+  const original = providers[0].models[0];
+  const active = structuredClone(template);
+  active.variants.push({ id: 'quick', settings: { reasoningEffort: 'low', store: true },
+    headers: { authorization: 'NEVER_COPY' }, body: { model: 'NEVER_COPY' } });
+  active.variants[0].settings.reasoningEffort = 'NEVER_COPY';
+  resolved = [active, original];
+  await notify();
+  const configured = register()[0].models[0];
+  assert.deepEqual(configured.variants, [
+    ...original.variants.slice(1), { id: 'quick', settings: { reasoningEffort: 'low' } },
+  ]);
+  assert.equal(configured.experimental?.defaultVariant, undefined);
+  assert.equal(original.experimental.defaultVariant, 'high');
+  assert.equal(JSON.stringify(configured).includes('NEVER_COPY'), false);
+  const afterChange = reloads;
+  resolved = [active, { ...configured, variants: [{ id: 'local', settings: { reasoningEffort: 'medium' } }] }];
+  active.variants.at(-1).headers.authorization = 'IGNORED';
+  await notify();
+  assert.equal(reloads, afterChange, 'Own model updates and ignored headers must not trigger a reload');
+  active.modelID = 'different-model';
+  await notify();
+  assert.deepEqual(register()[0].models[0], original);
+  catalog.clear();
+  const refreshed = register();
+  assert.equal(refreshed[0].models[0].limit.context, 32768);
+  assert.equal(refreshed[0].models[0].family, undefined);
+  assert.equal(refreshed[0].models[0].experimental, undefined);
+  assert.deepEqual(refreshed[0].models[0].variants, []);
+});
+
+test('Chat models follow their exact catalog entry across aliases and catalog changes', () => {
+  const providers = catalog([
+    { ...routes[1], id: 'glm-5.4' },
+    { ...routes[2], id: 'deepseek-flash' },
+  ]);
+  const [glm, deepseek] = forClient(providers, openCode(baseURL)).flatMap(p => p.models);
+  for (const model of [glm, deepseek]) {
+    assert.deepEqual(model.variants.map(v => v.body.reasoning_effort), ['low', 'high', 'max']);
+  }
+  const templates = new Map([
+    ['zhipuai-coding-plan', { ...glm, family: 'plan-family', experimental: { defaultVariant: 'deep' }, variants: [
+      { id: 'thinking', settings: { thinking: { type: 'enabled', clear_thinking: false, extra: 'NEVER_COPY' } } },
+      { id: 'deep', settings: { reasoningEffort: 'max', thinking: { type: 'enabled', clear_thinking: false } } },
+    ] }],
+    ['zhipuai', { ...glm, family: 'api-family', variants: [] }],
+    ['deepseek', { ...deepseek, family: 'deepseek-flash', experimental: { defaultVariant: 'other' }, variants: [
+      { id: 'none', body: { thinking: { type: 'disabled', extra: 'NEVER_COPY' }, reasoning_effort: 'NEVER_COPY' } },
+      { id: 'quick', settings: { reasoningEffort: 'low' }, body: { thinking: { type: 'enabled' }, model: 'NEVER_COPY' } },
+      { id: 'other', headers: { authorization: 'NEVER_COPY' } },
+    ] }],
+  ]);
+  function register() {
+    const models = [];
+    const editor = {
+      get(id) {
+        const source = templates.get(id);
+        return source && { models: new Map([[source.id, source]]) };
+      },
+      add: p => models.push(...p.models),
+    };
+    registerProviders(editor, forClient(providers, openCode(baseURL, editor)), new Map([[glm.id, { alias: 'GPT alias' }]]), 'TEST');
+    return models;
+  }
+  const [plan, flash] = register();
+  assert.equal(plan.name, 'GPT alias');
+  assert.equal(plan.family, 'plan-family');
+  assert.deepEqual(plan.variants, [
+    { id: 'thinking', body: { thinking: { type: 'enabled', clear_thinking: false } } },
+    { id: 'deep', settings: { reasoningEffort: 'max' }, body: { thinking: { type: 'enabled', clear_thinking: false } } },
+  ]);
+  assert.deepEqual(plan.experimental, { defaultVariant: 'deep' });
+  assert.deepEqual(flash.variants, [
+    { id: 'none', body: { thinking: { type: 'disabled' } } },
+    { id: 'quick', settings: { reasoningEffort: 'low' }, body: { thinking: { type: 'enabled' } } },
+  ]);
+  assert.equal(flash.experimental, undefined);
+  templates.get('zhipuai-coding-plan').modelID = 'different-model';
+  templates.get('deepseek').type = 'embedding';
+  const [api, fallback] = register();
+  assert.equal(api.family, 'api-family');
+  assert.deepEqual(api.variants, []);
+  assert.equal(fallback.family, undefined);
+  assert.deepEqual(fallback.variants.map(v => v.id), ['low', 'high', 'max']);
+});
+
+test('one validated catalog can target clients with different native protocols and configuration formats', () => {
+  const providers = catalog([
+    { ...routes[0], baseURL: 'NEVER_COPY', settings: { apiKey: 'NEVER_COPY' }, variants: ['NEVER_COPY'] },
+    ...routes.slice(1), { ...routes[0], id: 'second' },
+    { ...routes[0], id: 'wrong-protocol', path: '/chat/completions' },
+    { ...routes[2], id: 'unknown-vendor', vendor: 'unknown' },
+  ]);
+  const responsesOnly = { '/responses': group => group.models.map(model => ({ slug: model.id })) };
+  assert.deepEqual(forClient(providers, responsesOnly), [[{ slug: 'gpt-test' }, { slug: 'second' }]]);
+  assert.deepEqual(forClient(providers, { '/chat/completions': group => group.vendor }), ['glm', 'deepseek']);
+  assert.deepEqual(forClient(providers, {}), []);
+  const native = forClient(providers, openCode(baseURL));
+  assert.deepEqual(native.flatMap(p => p.models.map(m => m.modelID)), ['gpt-test', 'second', 'glm-test', 'deepseek-test']);
+  assert.ok(native.every(p => p.info.settings.baseURL === baseURL));
+  assert.ok(!JSON.stringify([providers, native]).includes('NEVER_COPY'));
+});
+
+test('catalog rejects duplicate, malformed or key-bearing IDs before client configuration', () => {
+  assert.throws(() => catalog(null));
+  assert.throws(() => catalog([...routes, { ...routes[1], id: routes[0].id }]));
+  assert.throws(() => catalog([{ ...routes[0], id: 'bad id' }]));
+  assert.throws(() => catalog([{ ...routes[0], id: 'gpt-' + key }], key), { message: 'Invalid model ID' });
+});
+
+test('native usage flags unsaved counts, interruptions and negative balances', async () => {
+  const daily = structuredClone(usage);
+  daily.unsaved = true;
+  daily.days[daily.today].gpt.Interrupted = 1;
+  const balances = structuredClone(quota);
+  balances.deepseek.windows[0].balance = '-0.01';
+  const card = await readNativeUsage(key, signal(), fixtureFetch({ '/usage': daily, '/quota': balances }));
+  assert.match(card.planLabel, /^Usage not saved to disk/);
+  assert.match(card.usage.windows['GPT · today'].valueLabel, /1 failed \(1 interrupted\)/);
+  assert.equal(card.usage.windows['DeepSeek · quota · CNY'].valueLabel, '-0.01 CNY');
+});
+
+test('53-week activity uses Host dates and distinguishes unknown, idle and partially measured days', () => {
+  const row = { Calls: 2, Failures: 0, Measured: 2, Input: 100, Output: 20, Cached: 30, Bytes: 456 };
+  const { days } = activity({ today: '2024-03-02', days: {
+    '2024-02-28': { glm: row, deepseek: row },
+    '2024-03-01': { glm: { ...row, Measured: 1 } },
+    '2024-03-02': { glm: { Calls: 7 } },
+    '2024-03-03': { glm: row },
+  } });
+  assert.equal(days.length, 53 * 7);
+  assert.deepEqual(days[0], { date: '2023-02-26', known: false, value: 0, tokens: null });
+  assert.deepEqual(days.slice(-4), [
+    { date: '2024-02-28', known: true, value: 4, tokens: 240 },
+    { date: '2024-02-29', known: true, value: 0, tokens: 0 },
+    { date: '2024-03-01', known: true, value: 2, tokens: null },
+    { date: '2024-03-02', known: false, value: 0, tokens: null },
+  ]);
+  const empty = activity({ today: '2024-03-03', days: {} });
+  assert.equal(empty.days.length, 52 * 7 + 1);
+  assert.deepEqual(empty.days.filter(d => d.known), [{ date: '2024-03-03', known: true, value: 0, tokens: 0 }]);
+  assert.equal(activity({ today: '2023-02-29', days: {} }).days, null);
+});
+
+test('page and Usage share only pending reads, filter inactive plans and retain all billed calls', async () => {
+  const observed = [];
+  const daily = structuredClone(usage);
+  daily.days[daily.today].glm = { Calls: 2, Failures: 1, Interrupted: 1, Measured: 2, Input: 40, Output: 5, Cached: 10, Bytes: 55 };
+  const plans = { glm: quota.glm, deepseek: quota.deepseek };
+  const reader = usageReader(key, signal(), fixtureFetch({ '/quota': plans, '/usage': daily }, observed));
+  const [overview, card, calendar] = await Promise.all([reader.overview(), reader.native(), reader.activity()]);
+  assert.deepEqual(observed.map(request => request.url).sort(), [`${baseURL}/quota`, `${baseURL}/usage`]);
+  assert.deepEqual(overview.quotas.map(q => [q.label, q.status]), [['GLM', 'unavailable'], ['DeepSeek', 'ok']]);
+  assert.equal(Object.keys(card.usage.windows).some(k => k.startsWith('GPT')), false);
+  assert.equal(card.usage.windows['GLM · today'].value.count, 2);
+  assert.deepEqual(overview.today, { Calls: 5, Failures: 2, Interrupted: 1, Measured: 4, Input: 140, Output: 25, Cached: 40 });
+  assert.deepEqual(calendar.days.at(-1), { date: daily.today, known: true, value: 5, tokens: null });
+  delete daily.days[daily.today].gpt;
+  assert.equal((await reader.activity()).days.at(-1).tokens, 45);
+  assert.deepEqual(observed.slice(2).map(request => request.url), [`${baseURL}/usage`]);
+  plans.glm = { status: 'ok', windows: [{ name: '5h', usedPercent: 0 }] };
+  assert.equal((await reader.native()).usage.windows['GLM · quota · 5h'].usedPercent, 0);
+  assert.equal(observed.length, 5);
+});
+
+test('a quota outage retains discovered vendors; rejected pairing never exposes upstream errors', async () => {
+  const reader = usageReader(key, signal(), fixtureFetch({
+    '/quota': Error('upstream details'), '/usage': { today: usage.today, days: {} },
+  }), baseURL, () => ['deepseek']);
+  const overview = await reader.overview();
+  assert.deepEqual(overview.quotas, [{ label: 'DeepSeek', status: 'unavailable', windows: {} }]);
+  const card = await reader.native();
+  assert.equal(card.usage.windows['DeepSeek · today'].value.count, 0);
+  assert.equal(card.planLabel, 'DeepSeek: Quota unavailable');
+  const denied = await readNativeUsage(key, signal(), async () => new Response('upstream details', { status: 403 }));
+  assert.equal(denied.error, 'Gateway key rejected');
+  assert.equal(denied.usage, null);
+  assert.ok(!JSON.stringify(denied).includes('upstream details'));
+});
+
+test('page and native Usage keep reported windows and exact balances, excluding GLM MCP', async () => {
+  const plans = {
+    gpt: { status: 'ok', windows: [{ name: 'weekly', usedPercent: 100 }] },
+    glm: { status: 'ok', windows: [{ name: 'MCP', usedPercent: 1 }, { name: '5h', usedPercent: 0 }, { name: 'weekly', usedPercent: 49 }] },
+    deepseek: { status: 'ok', windows: [{ name: 'CNY', balance: '-0.01' }, { name: 'USD', balance: '0.00' }] },
+  };
+  const reader = usageReader(key, signal(), fixtureFetch({ '/quota': plans }));
+  const [page, native] = await Promise.all([reader.overview(), reader.native()]);
+  assert.deepEqual(page.quotas, [
+    { label: 'GPT', status: 'ok', windows: { quota_weekly: { usedPercent: 100 } } },
+    { label: 'GLM', status: 'ok', windows: { quota_5h: { usedPercent: 0 }, quota_weekly: { usedPercent: 49 } } },
+    { label: 'DeepSeek', status: 'ok', windows: {
+      quota_CNY: { usedPercent: null, valueLabel: '-0.01 CNY' }, quota_USD: { usedPercent: null, valueLabel: '0.00 USD' },
+    } },
+  ]);
+  assert.equal(native.usage.windows['GLM · quota · MCP'], undefined);
+  assert.equal(native.usage.windows['GLM · quota · weekly'].usedPercent, 49);
+  plans.glm.windows = [plans.glm.windows[0]];
+  assert.deepEqual((await reader.overview()).quotas[1], { label: 'GLM', status: 'unavailable', windows: {} });
+});
+
+test('generic quota windows and uppercase usage counts preserve healthy vendors through partial quota failure', async () => {
+  const observed = [];
+  const result = await readUsage(key, signal(), fixtureFetch({}, observed));
+  assert.deepEqual(result.gpt.usage.windows.quota_5h, { usedPercent: 10, resetAt: 1700000000000 });
+  assert.deepEqual(result.gpt.usage.windows.quota_weekly, { usedPercent: 20 });
+  assert.equal(result.gpt.usage.windows.today.value.count, 3);
+  assert.equal(result.gpt.usage.windows.tokens.valueLabel, 'In 100 · Out 20 · Cached 30');
+  assert.equal(result.gpt.usage.windows.measured.valueLabel, '2/3 calls with token usage');
+  assert.equal(result.glm.ok, true);
+  assert.equal(result.glm.planLabel, 'Quota unavailable');
+  assert.equal(result.glm.usage.windows.today.value.count, 0);
+  assert.deepEqual(result.deepseek.usage.windows.quota_CNY, { usedPercent: null, valueLabel: '10.00 CNY' });
+  assert.deepEqual(observed.map(x => x.url).sort(), [`${baseURL}/quota`, `${baseURL}/usage`].sort());
+});
+
+test('independent endpoint failure, unsupported quota, empty ledger and rejected key remain distinguishable', async () => {
+  const noUsage = new Response('private error', { status: 503 });
+  const quotaOnly = await readUsage(key, signal(), fixtureFetch({ '/usage': noUsage }));
+  assert.equal(quotaOnly.gpt.ok, true);
+  assert.equal(quotaOnly.gpt.planLabel, 'Today usage unavailable');
+  assert.equal(quotaOnly.glm.ok, false);
+  const usageOnly = await readUsage(key, signal(), fixtureFetch({ '/quota': Error('raw upstream error') }));
+  assert.equal(usageOnly.gpt.usage.windows.today.value.count, 3);
+  const unsupported = await readUsage(key, signal(), fixtureFetch({
+    '/quota': { glm: { status: 'unsupported' } },
+    '/usage': { today: '2026-12-29', days: {} },
+  }));
+  assert.equal(unsupported.glm.planLabel, 'Quota unsupported');
+  assert.equal(unsupported.glm.usage.windows.today.value.count, 0);
+  const denied = await readUsage(key, signal(), fixtureFetch({
+    '/quota': new Response('raw key error', { status: 401 }),
+    '/usage': new Response('raw key error', { status: 401 }),
+  }));
+  assert.equal(denied.gpt.ok, false);
+  assert.match(denied.gpt.error, /Gateway key rejected/);
+  assert.equal(JSON.stringify(denied).includes('raw key error'), false);
+  const unconfigured = await readUsage(null, signal(), () => { assert.fail('Unconfigured key must not make network calls'); });
+  assert.equal(unconfigured.gpt.configured, false);
+});
+
+test('generic names, percent zero, millisecond resets and SDK size bounds', async () => {
+  const generic = await readUsage(key, signal(), fixtureFetch({ '/quota': {
+    gpt: { status: 'ok', windows: [
+      { name: 'burst', usedPercent: 0, resetAt: 1700000000123 },
+      { name: 'today', usedPercent: 15 },
+      { name: '__proto__', usedPercent: 1 },
+      { name: 'bad', usedPercent: -1 },
+      { name: 'leak', balance: 'sensitive text' },
+      ...Array.from({ length: 40 }, (_, i) => ({ name: `custom-${i}`, usedPercent: 42 })),
+    ] },
+  } }));
+  const windows = generic.gpt.usage.windows;
+  assert.deepEqual(windows.quota_burst, { usedPercent: 0, resetAt: 1700000000123 });
+  assert.equal(windows.quota_today.usedPercent, 15);
+  assert.equal(windows.today.value.count, 3);
+  assert.equal(windows.quota___proto__.usedPercent, 1);
+  assert.equal(windows.quota_bad, undefined);
+  assert.ok(Object.keys(windows).length <= 32);
+  const native = await readNativeUsage(key, signal(), fixtureFetch());
+  assert.equal(native.usage.windows['GPT · quota · 5h'].usedPercent, 10);
+  assert.equal(native.usage.windows['DeepSeek · quota · CNY'].valueLabel, '10.00 CNY');
+  assert.equal(native.usage.windows['GLM · today'].value.count, 0);
+  assert.match(native.planLabel, /GLM: Quota unavailable/);
+  const collision = await readNativeUsage(key, signal(), fixtureFetch({
+    '/quota': { gpt: { status: 'ok', windows: [{ name: 'today', usedPercent: 55 }] } },
+  }));
+  assert.equal(collision.usage.windows['GPT · today'].value.count, 3);
+  assert.equal(collision.usage.windows['GPT · quota · today'].usedPercent, 55);
+});
+
+test('service authenticates page and Usage requests and forwards only the fields needed by each action', async () => {
+  const dir = await temp();
+  let closeIPC, service;
+  try {
+    const bodies = [];
+    closeIPC = await listen(dir, async (body, path) => { bodies.push([path, body]); return { ok: true, data: { configured: true, ok: true, usage: { windows: {} } } }; });
+    const [entry] = await readdir(dir);
+    const metadata = JSON.parse(await readFile(join(dir, entry)));
+    assert.deepEqual(Object.keys(metadata), ['socket']);
+    assert.equal((await stat(join(dir, entry))).mode & 0o777, 0o600);
+    assert.equal((await stat(metadata.socket)).mode & 0o777, 0o600);
+    const token = 'synthetic-service-token';
+    service = startService({ OPENCHAMBER_SERVICE_DATA_DIR: dir, OPENCHAMBER_SERVICE_PORT: '0', OPENCHAMBER_SERVICE_TOKEN: token });
+    await once(service, 'listening');
+    const url = `http://127.0.0.1:${service.address().port}`;
+    assert.equal((await fetch(`${url}/health`)).status, 401);
+    assert.equal((await fetch(`${url}/health`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+    const input = { v: 1, requestId: 'fixture', method: 'usage.read', provider: quotaProvider, input: { credentials: { vendor: { key: 'DO_NOT_FORWARD' } } } };
+    const response = await fetch(`${url}/quota`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(input) });
+    assert.equal((await response.json()).ok, true);
+    assert.deepEqual(bodies, [['/quota', { v: 1, method: 'usage.read', provider: quotaProvider }]]);
+    const invalid = await fetch(`${url}/quota`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ ...input, provider: 'openai' }) });
+    assert.equal((await invalid.json()).ok, false);
+    assert.equal(bodies.length, 1);
+    const fields = { id: 'glm-test', name: 'Work', context: 16000 };
+    const request = { method: 'POST', body: JSON.stringify({ ...input, ...fields }) };
+    assert.equal((await fetch(url + '/edit', request)).status, 401);
+    for (const path of ['/status', '/refresh', '/overview', '/activity', '/edit']) {
+      const res = await fetch(url + path, { ...request, headers: { authorization: `Bearer ${token}` } });
+      assert.equal(res.status, 200);
+      assert.deepEqual(bodies.at(-1), [path, path === '/edit' ? fields : {}]);
+    }
+    assert.equal(bodies.length, 6);
+    assert.equal((await readFile(join(dir, entry), 'utf8')).includes(token), false);
+  } finally {
+    if (service) await new Promise(resolve => service.close(resolve));
+    await closeIPC?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Usage remains available after closing either workspace and skips an orphaned IPC socket', async t => {
+  const dir = await temp();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const open = id => listen(dir, async () => ({ ok: true, data: { id } }));
+  const first = await open('first');
+  const second = await open('second');
+  t.after(first);
+  t.after(second);
+  const current = async () => (await call(dir, {})).data.id;
+  assert.equal(await current(), 'second');
+  await second();
+  assert.equal(await current(), 'first');
+  const third = await open('third');
+  t.after(third);
+  await first();
+  assert.equal(await current(), 'third');
+  const [entry] = await readdir(dir);
+  const orphan = await readFile(join(dir, entry));
+  await third();
+  assert.deepEqual(await readdir(dir), []);
+  const fourth = await open('fourth');
+  t.after(fourth);
+  // Represent an unclean exit that left just the newer registration.
+  const stale = entry.replace(/\d+/, '99999999999999999999');
+  await writeFile(join(dir, stale), orphan, { mode: 0o600 });
+  assert.equal(await current(), 'fourth');
+  await fourth();
+  await assert.rejects(call(dir, {}));
+});
+
+test('native adapters use only an ephemeral loopback credential; Usage and discovery keep the paired key private', async () => {
+  const dir = await temp();
+  const previousFetch = globalThis.fetch;
+  const previousRoot = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  const observed = [];
+  const { ctx, transforms, hooks, methods, shellHooks } = transportContext();
+  let cleanup, reloads = 0, variable;
+  ctx.provider.reload = async () => { reloads++; };
+  const target = 'http://127.0.0.1:43521/v1';
+  globalThis.fetch = fixtureFetch({}, observed, target);
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
+  try {
+    let localToken;
+    cleanup = await plugin.setup(ctx, async (_, paired, token) => {
+      assert.equal(paired, key);
+      localToken = token;
+      return { baseURL: target, async close() {} };
+    });
+    const published = [];
+    transforms[0]({ get: () => undefined, add: provider => published.push(provider) });
+    assert.equal(published.length, 3);
+    assert.ok(typeof localToken === 'string' && localToken.length >= 32 && localToken !== key);
+    variable = methods.get(published[0].info.id).names[0];
+    for (const { info, models, sourceConnection } of published) {
+      assert.equal(models.length, 1);
+      assert.deepEqual(methods.get(info.id), { type: 'env', names: [variable] });
+      assert.deepEqual(sourceConnection, { type: 'env', name: variable });
+    }
+    assert.equal(process.env[variable], localToken);
+    const shell = { env: { [variable]: localToken, KEEP: 'unrelated' } };
+    shellHooks[0](shell);
+    assert.deepEqual(shell.env, { KEEP: 'unrelated' });
+    for (const secret of [key, localToken]) assert.ok(!JSON.stringify(published).includes(secret));
+    assert.ok(!Object.values(process.env).includes(key));
+    assert.equal(reloads, 1);
+    assert.equal(hooks.length, 3);
+    for (const { name, fn, options } of hooks) {
+      assert.equal(name, 'retry');
+      assert.ok(options.providerID.startsWith('turngate-'));
+      const event = { decision: { retry: true, delay: 1000 } };
+      fn(event);
+      assert.deepEqual(event.decision, { retry: false });
+    }
+    const bridgeDir = join(dir, 'guest-data', 'turngate-connector');
+    const data = await call(bridgeDir, { v: 1, method: 'usage.read', provider: quotaProvider });
+    assert.equal(data.data.usage.windows['DeepSeek · quota · CNY'].valueLabel, '10.00 CNY');
+    assert.equal((await readdir(bridgeDir)).length, 1);
+    assert.ok(observed.every(({ url }) => [`${target}/models`, `${target}/quota`, `${target}/usage`].includes(url)));
+    assert.ok(observed.every(({ options }) => options.headers.authorization === `Bearer ${key}`));
+    await cleanup();
+    assert.equal(process.env[variable], undefined);
+  } finally {
+    await cleanup?.();
+    globalThis.fetch = previousFetch;
+    if (previousRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = previousRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function transportContext(options = { apiKey: key }) {
+  const transforms = [], hooks = [], shellHooks = [];
+  const methods = new Map();
+  let integration;
+  let disposed = 0;
+  const registration = () => ({ dispose: async () => { disposed++; } });
+  return {
+    transforms, methods, hooks, shellHooks, disposed: () => disposed,
+    ctx: {
+      options,
+      integration: {
+        transform: async fn => {
+          integration = fn;
+          return registration();
+        },
+      },
+      provider: {
+        transform: async fn => {
+          // The V2 catalog resolves both transforms lazily on each read.
+          transforms.push(editor => {
+            methods.clear();
+            integration({ method: { update({ integrationID, method }) { methods.set(integrationID, method); } }, update: (_, edit) => edit({}) });
+            fn(editor);
+          });
+          return registration();
+        },
+        reload: async () => {},
+      },
+      event: { async *subscribe() {} },
+      model: {
+        async list() {
+          const providers = [];
+          transforms[0]({ get: () => undefined, add: p => providers.push(p) });
+          return { data: providers.flatMap(p => p.models) };
+        },
+      },
+      session: { hook: async (name, fn, options) => { hooks.push({ name, fn, options }); return registration(); } },
+      shell: { hook: async (name, fn) => { assert.equal(name, 'create.before'); shellHooks.push(fn); return registration(); } },
+    },
+  };
+}
+
+test('private model preferences propagate to other workspaces and survive removal of the editing workspace', async t => {
+  const root = await temp();
+  const dir = join(root, 'guest-data', 'turngate-connector');
+  const previous = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  const close = [];
+  t.after(async () => {
+    await Promise.all(close.map(fn => fn()));
+    if (previous === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = root;
+  const source = { '/models': { data: routes.slice(1) } };
+  t.mock.method(globalThis, 'fetch', fixtureFetch(source));
+  const first = transportContext(), second = transportContext();
+  for (const { ctx } of [first, second]) {
+    close.push(await plugin.setup(ctx, async () => ({ baseURL, async close() {} })));
+  }
+  const page = (path, input = {}) => call(dir, input, path);
+  const original = await page('/status');
+  const ids = routes.slice(1).map(route => route.id);
+  assert.deepEqual(original.models.map(m => m.id), ids);
+  assert.deepEqual([...second.methods.keys()], ['turngate-glm', 'turngate-deepseek']);
+  const [id] = ids;
+  const file = join(dir, 'models.json');
+  const edit = input => page('/edit', { id, ...input });
+  const otherModels = async () => (await first.ctx.model.list()).data;
+  const changed = await edit({ name: '  Work  ', context: 16000 });
+  assert.equal(changed.models[0].alias, 'Work');
+  await t.waitFor(async () => {
+    const [model] = await otherModels();
+    assert.equal(model.name, 'Work');
+    assert.equal(model.limit.context, 16000);
+  }, { timeout: 3000 });
+  for (const invalid of [{ context: 8191 }, { context: 32769 }, { context: 12000.5 },
+    { name: key }, { name: 'a\nb' }, { id: 'absent' }]) {
+    assert.ok((await edit({ name: '', ...invalid })).error);
+  }
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(file)), { [id]: { alias: 'Work', context: 16000 } });
+  await edit({ hidden: true });
+  await t.waitFor(async () => assert.deepEqual((await otherModels()).map(m => m.id), [ids[1]]), { timeout: 3000 });
+  await close[1]();
+  assert.equal((await page('/status')).models[0].hidden, true);
+  await edit({ id: '*', hidden: false });
+  assert.equal((await otherModels())[0].name, 'Work');
+  assert.deepEqual((await edit({ name: '', context: null })).models, original.models);
+  assert.deepEqual(JSON.parse(await readFile(file)), {});
+
+  source['/models'] = Error('upstream details');
+  const stale = await page('/refresh');
+  assert.ok(stale.connected && stale.warning && !stale.warning.includes('upstream details'));
+  assert.deepEqual(stale.models, original.models);
+  source['/models'] = new Response('upstream details', { status: 401 });
+  const revoked = await page('/refresh');
+  assert.equal(revoked.connected, false);
+  assert.deepEqual(revoked.models, []);
+  assert.deepEqual(await otherModels(), []);
+  assert.equal(first.methods.size, 0);
+});
+
+test('transport options and original device key bind discovery, native providers and Usage to the same returned URL', async () => {
+  const dir = await temp();
+  const savedFetch = globalThis.fetch;
+  const savedRoot = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  const targetURL = 'http://127.0.0.1:43127/v1';
+  const observed = [];
+  const options = {
+    apiKey: key, relayAddress: 'relay.example.com:443', gatewayServerName: 'host.example.com',
+    gatewayCA: '/synthetic/host-ca.pem', gzip: false,
+  };
+  const context = transportContext(options);
+  let closed = 0, cleanup;
+  globalThis.fetch = fixtureFetch({}, observed, targetURL);
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
+  try {
+    cleanup = await plugin.setup(context.ctx, async (receivedOptions, receivedKey) => {
+      assert.equal(receivedOptions, options);
+      assert.equal(receivedKey, key);
+      return { baseURL: targetURL, close: async () => { closed++; } };
+    });
+    const providers = [];
+    context.transforms[0]({ get: () => undefined, add: provider => providers.push(provider) });
+    assert.ok(providers.every(provider => provider.info.settings.baseURL === targetURL && provider.models.length === 1));
+    const native = await call(join(dir, 'guest-data', 'turngate-connector'), { v: 1, method: 'usage.read', provider: quotaProvider });
+    assert.equal(native.data.usage.windows['GPT · today'].value.count, 3);
+    assert.deepEqual(observed.map(entry => entry.url).sort(), ['/models', '/quota', '/usage'].map(path => `${targetURL}${path}`).sort());
+    assert.ok(observed.every(entry => entry.options.headers.authorization === `Bearer ${key}`));
+    await cleanup();
+    await cleanup();
+    assert.equal(closed, 1);
+    assert.equal(context.disposed(), 6);
+  } finally {
+    await cleanup?.();
+    globalThis.fetch = savedFetch;
+    if (savedRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = savedRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('initialization failure closes the transport and incomplete remote options never fall back to local plaintext', async () => {
+  const dir = await temp();
+  const savedFetch = globalThis.fetch;
+  const savedRoot = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
+  globalThis.fetch = async () => { assert.fail('Failed initialization must not discover over a fallback URL'); };
+  let closed = 0;
+  try {
+    const failure = transportContext();
+    failure.ctx.session.hook = async () => { throw Error('synthetic initialization failure'); };
+    await assert.rejects(plugin.setup(failure.ctx, async () => ({
+      baseURL: 'http://127.0.0.1:43127/v1', close: async () => { closed++; },
+    })), /Turngate initialization failed/);
+    assert.equal(closed, 1);
+    assert.equal(failure.disposed(), 3);
+    for (const method of failure.methods.values()) assert.equal(process.env[method.names[0]], undefined);
+    const incomplete = transportContext({ apiKey: key, relayAddress: 'relay.example.com:443' });
+    await assert.rejects(plugin.setup(incomplete.ctx), /Turngate initialization failed/);
+    assert.equal(incomplete.transforms.length, 0);
+    const invalidKey = transportContext({ apiKey: 'short' });
+    const cleanup = await plugin.setup(invalidKey.ctx, async () => { assert.fail('An invalid key must not open a transport'); });
+    const providers = [];
+    invalidKey.transforms[0]({ get: () => undefined, add: provider => providers.push(provider) });
+    assert.ok(providers.every(provider => provider.models.length === 0));
+    await cleanup();
+  } finally {
+    globalThis.fetch = savedFetch;
+    if (savedRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = savedRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('dist is a standalone executable extension with no runtime dependencies or install scripts', async () => {
+  const dir = await temp();
+  try {
+    await cp(new URL('./dist/', import.meta.url), dir, { recursive: true });
+    const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
+    for (const field of ['scripts', 'dependencies', 'devDependencies']) assert.equal(manifest[field], undefined);
+    assert.deepEqual((await readdir(dir)).sort(), [
+      'bridge.js', 'compat', 'compression.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
+      'page', 'turngate.svg', 'turngate-compress', 'THIRD_PARTY_NOTICES',
+    ].sort());
+    const { page, panel, providerLogos } = manifest.openchamber.contributes;
+    const html = await readFile(join(dir, page.entry), 'utf8');
+    assert.match(html, /<title>Turngate<\/title>/);
+    for (const [, asset] of html.matchAll(/(?:href|src)="\.\/([^"]+)"/g)) {
+      assert.ok((await stat(join(dir, 'page', asset))).size > 0);
+    }
+    assert.match(await readFile(join(dir, panel.icon), 'utf8'), /<svg /);
+    assert.deepEqual(providerLogos, Object.fromEntries(routes.map(r => ['turngate-' + r.vendor, panel.icon])));
+    const notices = await readFile(join(dir, 'THIRD_PARTY_NOTICES'), 'utf8');
+    assert.match(notices, /Magpie Connector[\s\S]*lucide-react[\s\S]*klauspost\/compress/);
+    assert.match(notices, /@lobehub\/icons[\s\S]*Copyright \(c\) 2023 LobeHub/);
+    const options = manifest.openchamber.contributes.opencodePlugin.options;
+    assert.deepEqual(options.map(option => option.id), ['apiKey', 'relayAddress', 'gatewayServerName', 'gatewayCA', 'gzip']);
+    assert.equal(options.find(option => option.id === 'apiKey').secret, true);
+    assert.equal(options.find(option => option.id === 'gzip').default, true);
+    // Listing providers would require stored vendor logins and deliver them to the service.
+    assert.deepEqual(manifest.openchamber.contributes.quota.providers, []);
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      for (const file of ['gateway', 'usage', 'bridge', 'service', 'transport', 'plugin/index', 'plugin/models']) {
+        await import('./' + file + '.js');
+      }
+      const {openTransport} = await import('./transport.js');
+      const transport = await openTransport({}, ${JSON.stringify(key)});
+      if (transport.baseURL !== ${JSON.stringify(baseURL)}) throw Error('Incorrect local address');
+      await transport.close();
+      const { compressor } = await import('./compression.js');
+      const worker = compressor();
+      const bytes = Buffer.alloc(10000, 65);
+      const compressed = await worker.encode(bytes, 'zstd', AbortSignal.timeout(5000));
+      await worker.close();
+      const { zstdDecompressSync } = await import('node:zlib');
+      if (!compressed || !zstdDecompressSync(compressed).equals(bytes)) throw Error('Missing or invalid Go helper');
+    `], { cwd: dir, encoding: 'utf8' });
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('manifest and Usage responses conform to the real OpenChamber SDK', {
+  skip: !process.env.OPENCHAMBER_SDK_ROOT && 'Set OPENCHAMBER_SDK_ROOT to a local OpenChamber packages/sdk checkout',
+}, async () => {
+  const sdk = process.env.OPENCHAMBER_SDK_ROOT;
+  const manifest = JSON.parse(await readFile(new URL('./dist/package.json', import.meta.url)));
+  const results = { ...await readUsage(key, signal(), fixtureFetch()), native: await readNativeUsage(key, signal(), fixtureFetch()) };
+  const run = spawnSync('bun', ['-e', `
+    import { parseManifest } from ${JSON.stringify(join(sdk, 'src/parse.ts'))};
+    import { quotaProviderSchemasV1 } from ${JSON.stringify(join(sdk, 'src/service-provider-schemas.ts'))};
+    import { quotaProviderIdOf } from ${JSON.stringify(join(sdk, 'src/manifest.ts'))};
+    import { Provider } from ${JSON.stringify(join(sdk, '../web/node_modules/@opencode/schema/dist/provider.js'))};
+    import { Model } from ${JSON.stringify(join(sdk, '../web/node_modules/@opencode/schema/dist/model.js'))};
+    const input = await Bun.stdin.json();
+    const parsed = parseManifest(input.manifest);
+    if (!parsed.ok) throw Error(JSON.stringify(parsed));
+    if (quotaProviderIdOf(parsed.manifest.contributes.panel.id) !== ${JSON.stringify(quotaProvider)}) throw Error('Incorrect native quota provider ID');
+    for (const value of Object.values(input.results)) quotaProviderSchemasV1.usage.parse(value);
+    for (const provider of input.providers) {
+      Provider.Info.make(provider.info);
+      for (const model of provider.models) Model.Info.make(model);
+    }
+    console.log('Real SDK manifest and quota schemas passed');
+  `], { input: JSON.stringify({ manifest, results, providers: forClient(catalog(routes), openCode(baseURL)) }), encoding: 'utf8' });
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /Real SDK manifest and quota schemas passed/);
+});

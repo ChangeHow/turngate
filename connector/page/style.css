@@ -1,0 +1,103 @@
+* { box-sizing: border-box }
+body { margin: 0; background: var(--oc-bg); color: var(--oc-fg); font: 14px/1.5 var(--oc-font,system-ui) }
+main { max-width: 800px; margin: auto; padding: clamp(14px,4vw,36px) }
+header, .line, footer, #bulk, .tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
+header, .line, footer { justify-content: space-between }
+header { gap: 12px }
+.logo { width: 36px; height: 36px; background: currentColor; mask: url(../turngate.svg) center / 34px no-repeat }
+h1 { font-size: 18px; margin: 0 auto 0 0 }
+h2 { font-size: 14px; margin: 0 }
+h1,h2 { font-weight: 600 }
+.model-heading { margin: 26px 0 10px }
+#summary section { margin-top: 24px; font-size: 13px; font-variant-numeric: tabular-nums }
+#summary .line { margin-bottom: 10px }
+#calendar .heatmap__row-labels { width: var(--weekday-width); margin: 0; padding-right: 8px }
+#calendar .heatmap__row-label { justify-content: flex-start }
+#calendar .heatmap__legend { justify-content: flex-end }
+#calendar .heatmap {
+  display: flex;
+  gap: 8px;
+  --activity-empty: color-mix(in oklab, var(--oc-muted-surface) 65%, var(--oc-border));
+  --activity-1: color-mix(in oklab, var(--oc-primary) 32%, var(--activity-empty));
+  --activity-2: color-mix(in oklab, var(--oc-primary) 68%, var(--activity-empty));
+  --activity-3: var(--oc-primary);
+  --activity-4: color-mix(in oklab, var(--oc-primary) 68%, var(--oc-fg));
+  --heatmap-label: var(--oc-muted);
+  --heatmap-tooltip-bg: var(--oc-elevated);
+  --heatmap-tooltip-text: var(--oc-elevated-fg);
+  --heatmap-tooltip-border: var(--oc-border);
+  --heatmap-tooltip-shadow: 0 4px 14px color-mix(in srgb, var(--oc-fg) 12%, transparent);
+}
+#calendar .heatmap__cell-slot:focus-visible { outline-color: var(--oc-focus) }
+#calendar .heatmap__tooltip { white-space: pre-line }
+#usage { container-type: inline-size; border-bottom: 1px solid var(--oc-border); padding-bottom: 14px }
+.limits { display: flex; flex-wrap: wrap; gap: 10px }
+.limits:not(:empty) { margin-bottom: 16px }
+.quota {
+  flex: 1 1 138px; min-width: 0; padding: 13px 14px;
+  border: 1px solid var(--oc-border); border-radius: 12px; background: var(--oc-subtle);
+}
+.quota.wide { flex: 2 1 264px }
+@container (width < 560px) {
+  .quota:not(.wide) ~ .wide { order: 1 }
+}
+.quota h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600 }
+.quota h3, .item .label { display: flex; align-items: center; gap: 7px; min-width: 0 }
+.brand-icon { display: flex; flex: none; font-size: 17px; pointer-events: none }
+.item .brand-icon { font-size: 16px }
+.windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr)); gap: 14px 18px }
+.windows > div { min-width: 0; overflow-wrap: anywhere }
+.windows .value { font-size: 22px; line-height: 1.3; font-weight: 600; letter-spacing: -.025em }
+.limits progress { display: block; appearance: none; width: 100%; height: 5px; border: 0; margin: 7px 0 5px; overflow: hidden; border-radius: 4px }
+.limits progress::-webkit-progress-bar { background: var(--oc-border) }
+.limits progress::-webkit-progress-value { background: var(--oc-primary) }
+.balance {
+  position: relative; isolation: isolate; overflow: hidden;
+  background: color-mix(in srgb, var(--oc-primary) 6%, var(--oc-bg));
+  border-color: color-mix(in srgb, var(--oc-primary) 12%, var(--oc-border));
+}
+.balance::before {
+  content: ""; position: absolute; right: -24px; bottom: -46px; width: 195px; height: 112px; z-index: -1;
+  background: repeating-radial-gradient(ellipse 72px 46px at bottom right,
+    transparent 0 5.5px, var(--oc-primary) 6px 6.6px, transparent 7px 8px);
+  mask: linear-gradient(145deg, transparent 34%, black 77%); opacity: .24;
+}
+.balance .value small { letter-spacing: normal }
+.stats { display: grid; grid-template-columns: 1.3fr 1.2fr 1fr 1fr; gap: 12px 20px }
+.stats > div { overflow-wrap: anywhere }
+@media (max-width: 680px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}
+.section-title { display: flex; align-items: center; gap: 5px }
+small { font-size: 12px; font-weight: 400; color: var(--oc-muted) }
+#message { color: var(--oc-warning-text) }
+#message:empty, [hidden] { display: none }
+.editor { border: 1px solid var(--oc-border); border-radius: 12px; padding: 12px 16px; margin-bottom: 10px }
+.item + .item { border-top: 1px solid var(--oc-border) }
+button { cursor: pointer }
+.icon:hover { background: var(--oc-hover) }
+label { display: grid; gap: 5px; margin-bottom: 12px; font-size: 13px }
+input, button { border-radius: 6px; font: inherit; padding: 6px 10px; border: 1px solid var(--oc-border); background: var(--oc-bg); color: inherit; min-width: 0 }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--oc-focus) }
+.apply { background: var(--oc-primary); color: var(--oc-primary-fg) }
+.item > .line { padding: 9px 0; font-size: 13px; flex-wrap: nowrap }
+.item .label { overflow-wrap: anywhere }
+.item .tools { flex-shrink: 0; gap: 1px }
+.tools small { margin-right: 6px }
+.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; color: var(--oc-muted); background: transparent }
+.icon svg { width: 14px; height: 14px; stroke-width: 1.7 }
+.icon:disabled { cursor: wait; opacity: .6 }
+@media (prefers-reduced-motion: no-preference) {
+  .icon:disabled svg { animation: refresh 1s linear infinite }
+}
+@keyframes refresh { to { transform: rotate(360deg) } }
+#bulk { flex-wrap: nowrap; color: var(--oc-muted); font-size: 12px }
+#bulk[hidden] { display: none }
+.bulk-action { padding: 0; border: 0; color: inherit; background: transparent }
+.bulk-action:hover { color: var(--oc-fg) }
+.dim { opacity: .5 }
+footer { margin-top: 12px; font-size: 13px }
+main[aria-busy=true] { opacity: .72 }
+@media (max-width: 510px) {
+  .tools small { max-width: 82px; text-align: right }
+}

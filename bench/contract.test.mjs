@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { connect, createServer } from 'node:net';
+import { test } from 'node:test';
+import { gzipSync, zstdCompressSync } from 'node:zlib';
+import { getJSON } from '../connector/dist/gateway.js';
+import { catalog, forClient } from '../connector/dist/compat/catalog.js';
+import { openCode } from '../connector/dist/compat/opencode.js';
+import { openTransport } from '../connector/dist/transport.js';
+import { readUsage } from '../connector/dist/usage.js';
+import { cluster, eventually, get, json, total } from './cluster.mjs';
+
+const chat = '/chat/completions';
+const body = (extra = {}) => JSON.stringify({ model: 'fixture-deepseek', stream: true, messages: [], ...extra });
+const post = (c, data, path = chat, signal = AbortSignal.timeout(8000)) => fetch(c.baseURL + path, {
+  method: 'POST', body: data, signal, redirect: 'error', headers: {
+    authorization: `Bearer ${c.key}`, 'content-type': 'application/json',
+    ...(Buffer.isBuffer(data) ? { 'content-encoding': 'gzip' } : {}),
+  },
+});
+const stats = async c => (await fetch(c.upstream + '/stats')).json();
+const usage = c => json(c.baseURL, '/usage', c.key);
+
+test('sequential requests reuse the authenticated TLS stream', async t => {
+  const c = await cluster({ production: true });
+  t.after(c.close);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await json(c.baseURL, '/models', c.key)).data.length, 1);
+    await c.metrics();
+  }
+  const { active, closed } = await c.metrics();
+  assert.deepEqual({ active, closed }, { active: 1, closed: 0 });
+});
+
+test('production Host and Relay serve the compiled connector over verified end-to-end TLS', async t => {
+  const c = await cluster({ production: true });
+  t.after(c.close);
+  const list = await json(c.baseURL, '/models', c.key);
+  assert.deepEqual(list.data, [{ id: 'smoke', path: chat, vendor: 'deepseek' }]);
+  assert.deepEqual(await json(c.local, '/health', c.key), { ok: true });
+  assert.equal((await get(c.local, '/health', 'invalid')).status, 401);
+  for (const override of [{ gatewayServerName: 'other.test' }, { gatewayCA: c.relayCA }]) {
+    const invalid = await openTransport({ ...c.options, ...override }, c.key);
+    try {
+      assert.equal((await get(invalid.baseURL, '/models', c.key)).status, 502);
+    } finally { await invalid.close(); }
+  }
+  const revoked = 'revoked'.repeat(6);
+  const invalid = await openTransport(c.options, revoked);
+  try {
+    assert.equal((await get(invalid.baseURL, '/models', revoked)).status, 401);
+  } finally { await invalid.close(); }
+});
+
+test('revoking one paired device blocks its next POST and preserves the shared ledger for the other', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const key = randomBytes(32).toString('hex');
+  await c.restartHost([c.key, key]);
+  const adapter = await openTransport(c.options, key);
+  t.after(adapter.close);
+  const other = { baseURL: adapter.baseURL, key };
+  for (const device of [c, other]) assert.match(await (await post(device, body())).text(), /data: \[DONE\]/);
+  const saved = await usage(other);
+  assert.equal(total(saved.days, 'deepseek').Calls, 2);
+  await c.restartHost([key]);
+  assert.equal((await post(c, body())).status, 401);
+  assert.equal((await get(c.baseURL, '/usage', c.key)).status, 401);
+  assert.deepEqual((await usage(other)).days, saved.days);
+  assert.match(await (await post(other, body())).text(), /data: \[DONE\]/);
+  assert.equal((await stats(c)).requests, 1);
+  assert.equal(total((await usage(other)).days, 'deepseek').Measured, 3);
+});
+
+test('only TLS records traverse the Relay data socket, including with gzip disabled', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const seen = [];
+  const tap = createServer(device => {
+    const relay = connect(Number(c.options.relayAddress.split(':')[1]), '127.0.0.1');
+    for (const [src, dst] of [[device, relay], [relay, device]]) {
+      src.on('data', chunk => seen.push(chunk));
+      src.on('error', () => dst.destroy());
+      src.pipe(dst);
+    }
+  });
+  tap.listen(0, '127.0.0.1');
+  await once(tap, 'listening');
+  const client = await openTransport({ ...c.options, relayAddress: `127.0.0.1:${tap.address().port}`, gzip: false }, c.key);
+  t.after(async () => { await client.close(); await new Promise(resolve => tap.close(resolve)); });
+  const marker = 'private-fixture-body'.repeat(100);
+  const res = await post({ ...client, key: c.key }, body({ messages: [{ role: 'user', content: marker }] }));
+  assert.match(await res.text(), /data: \[DONE\]/);
+  const onWire = Buffer.concat(seen);
+  assert.equal(onWire[0], 0x16); // TLS handshake record
+  assert.ok(onWire.length > marker.length);
+  for (const plain of [marker, c.key, 'Authorization:', 'fixture-vendor-only', 'data: [DONE]', 'chat.completion.chunk']) {
+    assert.equal(onWire.includes(plain), false);
+  }
+});
+
+test('plugin discovery, native streams, partial quota and shared persisted accounting', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const signal = AbortSignal.timeout(15000);
+  const models = await getJSON('/models', c.key, signal, fetch, c.baseURL);
+  const published = catalog(models.data.data, c.key);
+  const providers = forClient(published, openCode(c.baseURL));
+  assert.deepEqual(providers.map(p => p.models[0].modelID), ['fixture-gpt', 'fixture-glm', 'fixture-deepseek']);
+  assert.ok(providers.every(p => p.info.settings.baseURL === c.baseURL));
+  const gpt = body({ model: 'fixture-gpt', input: 'test' });
+  const glm = body({ model: 'fixture-glm' });
+  const data = body({ messages: [{ role: 'user', content: 'data'.repeat(10000) }] });
+  const [a, b, d, local] = await Promise.all([
+    post(c, gpt, '/responses'), post(c, glm), post(c, data), post({ key: c.key, baseURL: c.local + '/v1' }, gzipSync(data)),
+  ]);
+  assert.match(await a.text(), /response.output_text.delta[\s\S]*response.completed/);
+  assert.match(await b.text(), /data: \[DONE\]/);
+  const stream = await d.text();
+  assert.match(stream, /data: \[DONE\]\n\n$/);
+  assert.equal(stream, await local.text());
+  assert.equal((await stats(c)).requests, 4);
+  const { deepseek, gpt: codex, glm: zhipu } = await readUsage(c.key, signal, fetch, c.baseURL);
+  assert.equal(deepseek.usage.windows.today.value.count, 2);
+  assert.match(deepseek.usage.windows.tokens.valueLabel, /24690.*558.*18000/);
+  assert.equal(deepseek.usage.windows.quota_CNY.valueLabel, '10.00 CNY');
+  assert.equal(codex.usage.windows.quota_5h.usedPercent, 12);
+  assert.match(zhipu.planLabel, /Quota unavailable/);
+  assert.equal(zhipu.usage.windows.today.value.count, 1);
+  const { days, unsaved } = await usage(c);
+  assert.equal(unsaved, false);
+  assert.deepEqual(total(days, 'gpt'), {
+    Calls: 1, Measured: 1, Failures: 0, Interrupted: 0, Input: 100, Output: 2, Cached: 10, Bytes: Buffer.byteLength(gpt),
+  });
+  assert.deepEqual(total(days, 'deepseek'), {
+    Calls: 2, Measured: 2, Failures: 0, Interrupted: 0, Input: 24690, Output: 558, Cached: 18000, Bytes: data.length * 2,
+  });
+  assert.deepEqual(JSON.parse(await readFile(c.ledger, 'utf8')), days);
+  await c.restartHost();
+  assert.deepEqual((await usage(c)).days, days);
+});
+
+test('zstd negotiation reaches Host over the Relay and invalid frames never reach the vendor or ledger', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  await json(c.baseURL, '/models', c.key);
+  const data = body({ messages: [{ role: 'user', content: 'synthetic code '.repeat(20000) }] });
+  const encoded = zstdCompressSync(data);
+  const send = frame => fetch(c.baseURL + chat, {
+    method: 'POST', body: frame, signal: AbortSignal.timeout(8000),
+    headers: { authorization: `Bearer ${c.key}`, 'content-encoding': 'zstd' },
+  });
+  const before = await c.metrics();
+  const [auto, supplied] = await Promise.all([post(c, data), send(encoded)]);
+  assert.equal(auto.status, 200);
+  assert.equal(supplied.status, 200);
+  const text = await auto.text();
+  assert.match(text, /data: \[DONE\]\n\n$/);
+  assert.equal(text, await supplied.text());
+  assert.ok((await c.metrics()).up - before.up < data.length, 'expected both inputs to be compressed');
+  // The largest window produced by the bundled encoder must fit Host's decoder.
+  const limit = 32 << 20;
+  const largest = await post(c, data.padEnd(limit));
+  assert.equal(largest.status, 200);
+  assert.equal(await largest.text(), text);
+  const corrupt = await send(encoded.subarray(0, -1));
+  assert.equal(corrupt.status, 400);
+  assert.equal(corrupt.headers.get('x-should-retry'), 'false');
+  const { requests, zstdPosts } = await stats(c);
+  assert.equal(zstdPosts, 4);
+  assert.equal(requests, 3);
+  assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
+    Calls: 3, Measured: 3, Failures: 0, Interrupted: 0, Input: 37035, Output: 837, Cached: 27000, Bytes: data.length * 2 + limit,
+  });
+});
+
+test('native tool arguments arrive before completion, in order, and only usage reaches disk', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const fn = { name: 'read', description: 'fixture-only'.repeat(128), parameters: { type: 'object', properties: { path: { type: 'string' } } } };
+  for (const vendor of ['gpt', 'glm', 'deepseek']) {
+    const gpt = vendor === 'gpt';
+    const request = JSON.stringify({
+      _fixture: 'tool', model: `fixture-${vendor}`, stream: true,
+      ...(gpt ? { input: 'fixture', tools: [{ type: 'function', ...fn }] }
+        : { messages: [], tools: [{ type: 'function', function: fn }] }),
+    });
+    const res = await post(c, request, gpt ? '/responses' : chat);
+    assert.equal(res.status, 200);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let stream = '';
+    while (!stream.endsWith('\n\n') || !stream.includes('{\\"path\\":')) {
+      const { done, value } = await reader.read();
+      assert.equal(done, false, 'stream ended before first tool fragment');
+      stream += value;
+    }
+    assert.equal(total((await usage(c)).days, vendor).Calls, 0);
+    assert.equal((await fetch(c.upstream + '/release-tool', { method: 'POST' })).status, 204);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      stream += value;
+    }
+    const frames = stream.trimEnd().split('\n\n').map(s => s.split('\n').at(-1).slice('data: '.length));
+    if (!gpt) assert.equal(frames.pop(), '[DONE]');
+    const events = frames.map(s => JSON.parse(s));
+    const first = gpt ? events[0].item : events[0].choices[0].delta.tool_calls[0];
+    assert.equal(gpt ? first.call_id : first.id, 'call_1');
+    assert.equal(gpt ? first.name : first.function.name, 'read');
+    const args = gpt ? events.slice(1, 3).map(e => e.delta)
+      : events.slice(0, 2).map(e => e.choices[0].delta.tool_calls[0].function.arguments);
+    assert.deepEqual(JSON.parse(args.join('')), { path: 'turngate-fixture.txt' });
+    if (gpt) {
+      assert.deepEqual(events.map(e => e.type), ['response.output_item.added', 'response.function_call_arguments.delta',
+        'response.function_call_arguments.delta', 'response.function_call_arguments.done', 'response.output_item.done', 'response.completed']);
+      assert.equal(events[3].arguments, args.join(''));
+      assert.equal(events[4].item.arguments, args.join(''));
+    } else assert.equal(events[1].choices[0].finish_reason, 'tool_calls');
+    assert.deepEqual(total((await usage(c)).days, vendor), {
+      Calls: 1, Measured: 1, Failures: 0, Interrupted: 0, Input: 19, Output: 4, Cached: 12, Bytes: Buffer.byteLength(request),
+    });
+  }
+  assert.equal((await stats(c)).requests, 3);
+  const saved = await readFile(c.ledger, 'utf8');
+  for (const text of ['turngate-fixture.txt', 'read', 'fixture-only', 'call_1', c.key]) assert.ok(!saved.includes(text));
+});
+
+test('invalid inputs stay local; upstream rejection and cut streams are never replayed', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  assert.equal((await post(c, body(), '/responses')).status, 404);
+  assert.equal((await post(c, body({ model: 'unknown' }))).status, 404);
+  assert.equal((await post(c, Buffer.from('invalid gzip'))).status, 400);
+  const tooLarge = gzipSync(Buffer.alloc((32 << 20) + 1, 32), { level: 1 });
+  assert.equal((await post(c, tooLarge)).status, 400);
+  assert.equal((await stats(c)).requests, 0);
+  const rejected = body({ _fixture: 'reject' });
+  const redirected = body({ _fixture: 'redirect' });
+  const cut = body({ _fixture: 'cut' });
+  for (const [data, status] of [[rejected, 429], [redirected, 502]]) {
+    const res = await post(c, data);
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get('x-should-retry'), 'false');
+    assert.equal(await res.text(), '');
+  }
+  const res = await post(c, cut);
+  if (res.status === 200) await assert.rejects(res.text());
+  else assert.equal(res.status, 502);
+  assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
+    Calls: 3, Measured: 0, Failures: 3, Interrupted: 1, Input: 0, Output: 0, Cached: 0,
+    Bytes: rejected.length + redirected.length + cut.length,
+  });
+  assert.equal((await stats(c)).requests, 3);
+});
+
+test('an HTTP 200 vendor interruption keeps trailing usage and survives a Host restart', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const data = body({ _fixture: 'aborted' });
+  const res = await post(c, data);
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /"finish_reason":"aborted"[\s\S]*"usage"[\s\S]*data: \[DONE\]\n\n$/);
+  assert.equal((await stats(c)).requests, 1);
+  const { deepseek } = await readUsage(c.key, AbortSignal.timeout(8000), fetch, c.baseURL);
+  assert.match(deepseek.usage.windows.today.valueLabel, /1 failed \(1 interrupted\)/);
+  assert.match(deepseek.usage.windows.tokens.valueLabel, /In 17 · Out 1 · Cached 9/);
+  await c.restartHost();
+  assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
+    Calls: 1, Measured: 1, Failures: 1, Interrupted: 1, Input: 17, Output: 1, Cached: 9, Bytes: data.length,
+  });
+});
+
+test('caller cancellation and Relay loss cancel the vendor, reconnect only serves a new request', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const held = body({ _fixture: 'hold' });
+  for (const attempt of [1, 2]) {
+    const controller = new AbortController();
+    const res = await post(c, held, chat, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]));
+    const reader = res.body.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /chat.completion.chunk/);
+    const interrupted = assert.rejects(reader.read());
+    if (attempt === 1) controller.abort();
+    else await c.restartRelay();
+    await interrupted;
+    await eventually(async () => (await stats(c)).cancellations === attempt, 'upstream cancellation');
+  }
+  const next = await post(c, body());
+  assert.match(await next.text(), /data: \[DONE\]/);
+  assert.equal((await stats(c)).requests, 3);
+  assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
+    Calls: 3, Measured: 1, Failures: 2, Interrupted: 2, Input: 12345, Output: 279, Cached: 9000,
+    Bytes: held.length * 2 + body().length,
+  });
+});
+
+test('a controlled Host shutdown persists a still-streaming call exactly once', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const held = body({ _fixture: 'hold' });
+  const res = await post(c, held);
+  const reader = res.body.getReader();
+  const first = await reader.read();
+  assert.ok(first.value.length > 0);
+  const interrupted = assert.rejects(reader.read());
+  await c.restartHost();
+  await interrupted;
+  assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
+    Calls: 1, Measured: 0, Failures: 1, Interrupted: 1, Input: 0, Output: 0, Cached: 0, Bytes: held.length,
+  });
+  assert.equal((await stats(c)).requests, 0);
+});

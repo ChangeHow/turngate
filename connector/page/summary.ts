@@ -1,0 +1,182 @@
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { CalendarHeatmap, type CalendarCell, type CalendarDay, type CalendarHeatmapProps } from '@thilakbhat/heatmap-ui';
+import '@thilakbhat/heatmap-ui/styles.css';
+import { prependBrand } from './brand.js';
+import type { Activity, Overview, PageRequest, PageResponses } from '../src/contracts.js';
+
+const $ = (id: string) => document.getElementById(id)!;
+const chart = createRoot($('calendar'));
+const weeks = 53;
+const weekdayWidth = 34;
+let width = 0;
+new ResizeObserver(([entry]) => {
+  const next = entry?.contentRect.width;
+  if (!next || next === width) return;
+  width = next;
+  if (values) renderChart();
+}).observe($('calendar'));
+const colors = [1, 2, 3, 4].map(level => `var(--activity-${level})`);
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
+function describe(day: CalendarCell) {
+  if (!day.known) return `${day.date} · 暂无数据`;
+  const tokens = typeof day.meta === 'number' ? compact.format(day.meta) : '—';
+  const calls = day.value < 1000 ? day.value : `${+(day.value / 1000).toFixed(2)}k`;
+  return `${day.date}\n${tokens} Token · ${calls} 次调用`;
+}
+let values: CalendarDay[] | null = null;
+let theme: string;
+
+export function setTheme(mode: string) {
+  if (theme === mode) return;
+  theme = mode;
+  if (values) renderChart();
+}
+
+function renderChart() {
+  const to = values?.at(-1)?.date;
+  if (width <= weekdayWidth || !values || !to) return;
+  const available = width - weekdayWidth;
+  const gap = Math.min(3, Math.floor(available / (weeks * 4)));
+  const cellSize = (available - (weeks - 1) * gap) / weeks;
+  const props: CalendarHeatmapProps & { 'data-heatmap-theme': string; style: { '--weekday-width': string } } = {
+    values, to, today: to, weeks, cellSize, gap, overflow: 'visible',
+    showWeekdayLabels: true, style: { '--weekday-width': `${weekdayWidth}px` },
+    colors, emptyColor: 'var(--activity-empty)', 'data-heatmap-theme': theme,
+    showLegend: true, legendLabels: { less: '少', more: '多', unknown: '暂无数据' },
+    unitLabel: '次调用', tooltip: describe, cellLabel: describe,
+  };
+  chart.render(createElement(CalendarHeatmap, props));
+}
+
+function calendar({ days }: Activity) {
+  if (!days?.some(day => day.known)) throw Error();
+  values = days.map(({ date, value, known, tokens }) => ({ date, value, known, meta: tokens }));
+  const total = days.reduce((sum, day) => sum + (day.known ? day.value : 0), 0);
+  const partial = days.some(day => !day.known);
+  $('activity-total').textContent = `近 ${weeks} 周 · ${partial ? '已记录 ' : ''}${total.toLocaleString('zh-CN')} 次`;
+  renderChart();
+}
+
+function metric(label: string, value?: string | null, unit?: string) {
+  const item = document.createElement('div');
+  const title = document.createElement('small');
+  title.textContent = label;
+  const text = document.createElement('div');
+  text.className = 'value';
+  text.textContent = value ?? '—';
+  if (unit) {
+    const suffix = document.createElement('small');
+    suffix.textContent = unit;
+    text.append(' ', suffix);
+  }
+  item.append(title, text);
+  return item;
+}
+
+function period(vendor: string, name: string, remaining: number, resetAt?: number) {
+  const label = name === 'weekly' ? '每周' : name.replace(/^(\d+)h$/, '$1 小时');
+  const item = metric(`${label}剩余`, `${+remaining.toFixed(1)}%`);
+  const bar = document.createElement('progress');
+  bar.max = 100;
+  bar.value = remaining;
+  bar.setAttribute('aria-label', `${vendor} ${label}剩余额度`);
+  item.append(bar);
+  if (resetAt) {
+    const time = document.createElement('small');
+    time.textContent = new Date(resetAt).toLocaleString('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }) + ' 重置';
+    item.append(time);
+  }
+  return item;
+}
+
+function quotaCard({ label, windows, status }: Overview['quotas'][number]) {
+  const card = document.createElement('article');
+  card.className = 'quota';
+  const title = document.createElement('h3');
+  title.textContent = label;
+  prependBrand(title, label);
+  const items = document.createElement('div');
+  items.className = 'windows';
+  card.append(title, items);
+  if (status !== 'ok') {
+    const note = document.createElement('small');
+    note.textContent = status === 'unsupported' ? '暂不支持额度查询' : '额度暂不可用';
+    items.append(note);
+    return card;
+  }
+  for (const [key, span] of Object.entries(windows)) {
+    const name = key.slice('quota_'.length);
+    if (span.valueLabel) {
+      const [amount] = span.valueLabel.split(' ');
+      items.append(metric('账户余额', amount, name));
+      card.classList.add('balance');
+    }
+    if (span.usedPercent != null) {
+      items.append(period(label, name, 100 - span.usedPercent, span.resetAt));
+    }
+  }
+  if (items.childElementCount > 1) card.classList.add('wide');
+  return card;
+}
+
+function overview({ quotas, today, unsaved }: Overview) {
+  if (!today && !quotas?.length) throw Error();
+  const limits = document.createElement('div');
+  limits.className = 'limits';
+  limits.append(...quotas.map(quotaCard));
+  $('plan').textContent = unsaved ? '统计尚未写入磁盘' : '';
+  const stats = document.createElement('div');
+  stats.className = 'stats';
+  if (today) {
+    const { Calls, Failures, Interrupted, Measured, Input, Output, Cached } = today;
+    const measured = Measured > 0 || !Calls;
+    stats.append(
+      metric('今日调用', `${Calls} 次 · ${Failures} 失败${Interrupted ? `（${Interrupted} 中断）` : ''}`),
+      metric('今日 Token', measured ? `↑ ${compact.format(Input)} · ↓ ${compact.format(Output)}` : null),
+      metric('缓存读取', measured ? compact.format(Cached) : null),
+      metric('已计量调用', `${Measured} / ${Calls} 次`),
+    );
+  } else stats.textContent = '今日用量不可用';
+  $('usage').replaceChildren(limits, stats);
+}
+
+export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', title: string, click: () => void) => HTMLButtonElement) {
+  function section<P extends '/activity' | '/overview'>(
+    title: string, path: P, render: (value: PageResponses[P]) => void, unavailable: () => void,
+  ) {
+    const button = icon('RefreshCw', `刷新${$(title).textContent}`, refresh);
+    $(title).after(button);
+    async function refresh() {
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        render(await request(path));
+      } catch {
+        unavailable();
+      } finally {
+        button.disabled = false;
+      }
+    }
+    return refresh;
+  }
+  const refreshCalendar = section('activity-title', '/activity', calendar, () => {
+    values = null;
+    $('activity-total').textContent = '';
+    chart.render('暂无逐日调用数据');
+  });
+  const refreshUsage = section('usage-title', '/overview', overview, () => {
+    $('plan').textContent = '';
+    $('usage').textContent = '暂无用量数据';
+  });
+  return () => {
+    values = null;
+    $('plan').textContent = $('activity-total').textContent = '';
+    $('usage').textContent = '正在读取…';
+    chart.render('正在读取…');
+    refreshCalendar();
+    refreshUsage();
+  };
+}

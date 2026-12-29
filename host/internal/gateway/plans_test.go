@@ -1,0 +1,258 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestInvalidConfigurationDoesNotPublishModels(t *testing.T) {
+	const vendor = "fixture-vendor-credential-0123456789"
+	for _, tc := range []struct{ name, key, value string }{
+		{"missing device key", "GATEWAY_KEYS", ""},
+		{"short second key", "GATEWAY_KEYS", benchKey + ",short"},
+		{"duplicate device key", "GATEWAY_KEYS", benchKey + "," + benchKey},
+		{"relay and device share a key", "RELAY_KEY", benchKey},
+		{"vendor and device share a key", "GATEWAY_KEYS", vendor},
+		{"vendor and relay share a key", "RELAY_KEY", vendor},
+		{"unknown GLM plan", "GLM_PLAN", "other"},
+		{"no eligible models", "DEEPSEEK_API_KEY", ""},
+		{"duplicate model", "DEEPSEEK_MODELS", "fixture,fixture"},
+		{"invalid inventory entry", "DEEPSEEK_MODELS", "fixture,bad id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				"GATEWAY_KEYS": benchKey, "DEEPSEEK_MODELS": "fixture", "DEEPSEEK_API_KEY": vendor,
+				"USAGE_FILE": filepath.Join(t.TempDir(), "usage.json"),
+			}
+			env[tc.key] = tc.value
+			g, err := New(func(name string) string { return env[name] })
+			if g != nil || err == nil || strings.Contains(err.Error(), vendor) || strings.Contains(err.Error(), benchKey) {
+				t.Fatal("expected safe startup failure")
+			}
+		})
+	}
+}
+
+func TestModelCancellation(t *testing.T) {
+	cancelled := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, firstEvent)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(cancelled)
+	}))
+	defer up.Close()
+	g := benchGateway(t, up.URL)
+	s := httptest.NewServer(g)
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", s.URL+"/v1/chat/completions", strings.NewReader(`{"model":"fixture","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+benchKey)
+	r, err := g.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	r.Body.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("vendor request not cancelled")
+	}
+	s.Close()
+	if c := g.stats.days[today()]["deepseek"]; c.Calls != 1 || c.Failures != 1 || c.Interrupted != 1 || c.Measured != 0 {
+		t.Fatalf("cancelled request: %+v", c)
+	}
+}
+
+func callGateway(g *gateway, path, key, body string) *httptest.ResponseRecorder {
+	method := "GET"
+	if body != "" {
+		method = "POST"
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w
+}
+
+func TestNewPlanThroughPublicAPI(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer fixture-secret" {
+			t.Error("credential isolation")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"units\":27}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	g := benchGateway(t, upstream.URL)
+	g.models = catalog(func(name string) string {
+		if name == "EXTRA_MODELS" {
+			return "new-model"
+		}
+		return ""
+	}, map[string]providerFactory{
+		"extra": func(func(string) string) plan {
+			return plan{protocol: "/chat/completions", endpoint: upstream.URL, credential: "fixture-secret", observe: func(data []byte, event string, c *counts) responseState {
+				var result struct{ Units int64 }
+				if json.Unmarshal(data, &result) != nil {
+					return responseInvalid
+				}
+				c.Input = result.Units
+				c.Measured = 1
+				return responseOpen
+			}}
+		},
+	})
+	const path = "/v1/chat/completions"
+	const body = `{"model":"new-model","stream":true}`
+	for _, tc := range []struct {
+		path, key, body string
+		want            int
+	}{
+		{path, "wrong", body, 401}, {"/v1/responses", benchKey, body, 404}, {path, benchKey, `{"model":"missing"}`, 404},
+		{"/v1/models", benchKey, "", 200}, {path, benchKey, body, 200},
+	} {
+		w := callGateway(g, tc.path, tc.key, tc.body)
+		if w.Code != tc.want || strings.Contains(w.Body.String(), "fixture-secret") {
+			t.Fatalf("unexpected response at %s: %d", tc.path, w.Code)
+		}
+		if tc.path == "/v1/models" && !strings.Contains(w.Body.String(), `"id":"new-model"`) {
+			t.Fatal("missing catalog entry")
+		}
+	}
+	var usage struct {
+		Today string
+		Days  map[string]map[string]counts
+	}
+	if err := json.Unmarshal(callGateway(g, "/v1/usage", benchKey, "").Body.Bytes(), &usage); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || usage.Days[usage.Today]["extra"] != (counts{Calls: 1, Measured: 1, Input: 27, Bytes: int64(len(body))}) {
+		t.Fatal("unexpected ledger or upstream calls")
+	}
+}
+
+type fixtureHTTP func(*http.Request) *http.Response
+
+func (f fixtureHTTP) RoundTrip(r *http.Request) (*http.Response, error) { return f(r), nil }
+
+func TestPlanQuotaIsolation(t *testing.T) {
+	env := map[string]string{"GPT_MODELS": "one,two", "GLM_MODELS": "three", "DEEPSEEK_MODELS": "four", "CODEX_ACCESS_TOKEN": "a", "CODEX_ACCOUNT_ID": "account", "GLM_API_KEY": "b", "DEEPSEEK_API_KEY": "c"}
+	g := benchGateway(t, "")
+	g.models = catalog(func(k string) string { return env[k] }, providers)
+	var calls atomic.Int32
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		calls.Add(1)
+		status := 200
+		var body, auth string
+		switch r.URL.Host + r.URL.Path {
+		case "chatgpt.com/backend-api/wham/usage":
+			auth = "Bearer a"
+			if r.Header.Get("ChatGPT-Account-ID") != "account" {
+				t.Error("missing account")
+			}
+			body = `{"rate_limit":{"primary_window":{"used_percent":0,"reset_at":1700000000,"limit_window_seconds":18000}}}`
+		case "open.bigmodel.cn/api/monitor/usage/quota/limit":
+			auth = "b"
+			status = 429
+			body = "sensitive upstream error"
+		case "api.deepseek.com/user/balance":
+			auth = "Bearer c"
+			body = `{"balance_infos":[{"currency":"CNY","total_balance":"10.00"}]}`
+		default:
+			t.Error("unexpected destination")
+		}
+		if r.Header.Get("Authorization") != auth {
+			t.Error("wrong provider key")
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+	})
+	w := callGateway(g, "/v1/quota", benchKey, "")
+	var got map[string]allowance
+	if json.Unmarshal(w.Body.Bytes(), &got) != nil || strings.Contains(w.Body.String(), "sensitive") || calls.Load() != 3 || got["glm"].Status != "unavailable" || got["deepseek"].Status != "ok" || got["gpt"].Status != "ok" {
+		t.Fatal("partial quota failure not isolated")
+	}
+	a := got["gpt"].Windows[0]
+	if a.Name != "5h" || a.Used == nil || *a.Used != 0 || a.Reset != 1700000000000 || got["deepseek"].Windows[0].Balance != "10.00" {
+		t.Fatal("quota precision")
+	}
+	glm := glmQuota([]byte(`{"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":6,"number":7,"percentage":40,"nextResetTime":1700000000000}]}}`))
+	if len(glm) != 1 || glm[0].Name != "weekly" || *glm[0].Used != 40 || glm[0].Reset != a.Reset {
+		t.Fatal("GLM window")
+	}
+}
+
+func TestCodexWeeklyOnlyQuota(t *testing.T) {
+	for _, key := range []string{"primary_window", "secondary_window"} {
+		body := `{"rate_limit":{"` + key + `":{"used_percent":37,"limit_window_seconds":604800,"reset_at":1798853400}}}`
+		windows := codexQuota([]byte(body))
+		if len(windows) != 1 || windows[0].Name != "weekly" || windows[0].Used == nil || *windows[0].Used != 37 || windows[0].Reset != 1798853400000 {
+			t.Fatalf("unexpected quota for %s: %+v", key, windows)
+		}
+	}
+}
+
+func TestCodexFailureAccounting(t *testing.T) {
+	g := benchGateway(t, "")
+	env := map[string]string{"GPT_MODELS": "one", "CODEX_ACCESS_TOKEN": "test", "OPENAI_API_KEY": "unused"}
+	g.models = catalog(func(k string) string { return env[k] }, providers)
+	const failed = "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		var obj map[string]any
+		if json.NewDecoder(r.Body).Decode(&obj) != nil || obj["store"] != false || obj["max_output_tokens"] != nil || r.URL.Host != "chatgpt.com" || r.Header.Get("Authorization") != "Bearer test" {
+			t.Error("wrong subscription request")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(failed))}
+	})
+	w := callGateway(g, "/v1/responses", benchKey, `{"model":"one","stream":true,"store":true,"max_output_tokens":55}`)
+	if w.Body.String() != failed || g.stats.days[today()]["gpt"].Failures != 1 {
+		t.Fatal("model failure lost")
+	}
+}
+
+func TestResponsesAPIRequestsAreStateless(t *testing.T) {
+	env := map[string]string{"GPT_MODELS": "one", "OPENAI_API_KEY": "fixture-api"}
+	g := benchGateway(t, "")
+	g.models = catalog(func(k string) string { return env[k] }, providers)
+	calls := 0
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		calls++
+		var obj map[string]any
+		if json.NewDecoder(r.Body).Decode(&obj) != nil || obj["store"] != false ||
+			obj["max_output_tokens"] != float64(55) || obj["input"] != "fixture" ||
+			r.URL.String() != "https://api.openai.com/v1/responses" || r.Header.Get("Authorization") != "Bearer fixture-api" {
+			t.Fatal("wrong API storage flag, request fields or destination")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"status":"completed","usage":{"input_tokens":3,"output_tokens":1}}`))}
+	})
+	for _, extra := range []string{"", `,"store":true`} {
+		body := `{"model":"one","input":"fixture","max_output_tokens":55` + extra + `}`
+		if w := callGateway(g, "/v1/responses", benchKey, body); w.Code != 200 {
+			t.Fatal("stateless API request failed")
+		}
+	}
+	for _, extra := range []string{`"background":true`, `"conversation":"conv_fixture"`} {
+		if w := callGateway(g, "/v1/responses", benchKey, `{"model":"one",`+extra+`}`); w.Code != 400 {
+			t.Fatal("stateful request was not rejected locally")
+		}
+	}
+	if calls != 2 || g.stats.days[today()]["gpt"].Measured != 2 {
+		t.Fatal("unexpected API calls or ledger count")
+	}
+}
