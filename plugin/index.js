@@ -1,0 +1,290 @@
+import { isDeepStrictEqual } from 'node:util';
+import { randomBytes } from 'node:crypto';
+import { watch } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { listen } from '../bridge.js';
+import { Diagnostics } from '../diagnostics.js';
+import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
+import { catalog } from '../compat/catalog.js';
+import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
+import { usageReader } from '../usage.js';
+import { deviceToken, openTransport, PairingError } from '../transport.js';
+import { registerProvider } from './models.js';
+import { catalogCache } from './cache.js';
+import { edit, load } from './preferences.js';
+export async function setup(ctx, connectTransport = openTransport) {
+    const options = ctx.options ?? {};
+    const root = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    const dir = root && isAbsolute(root) ? join(root, 'guest-data', 'turngate-connector') : undefined;
+    if (dir)
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+    const diagnostics = new Diagnostics(dir);
+    let key = gatewayKey(options.apiKey);
+    let warning = key ? '' : '请在 Plugin options 中填写 Gateway domain 和 API Key。';
+    // A native key connection is persisted by OpenCode; provider settings are
+    // public. Bind only this instance's temporary, POST-only loopback credential.
+    const variable = `TURNGATE_LOOPBACK_${randomBytes(16).toString('hex')}`;
+    const adapterKey = randomBytes(32).toString('hex');
+    const controller = new AbortController();
+    const { signal } = controller;
+    let transport;
+    let closeIPC;
+    let timer;
+    const registrations = [];
+    let cleanupPending;
+    const cleanup = () => cleanupPending ??= (async () => {
+        controller.abort();
+        if (process.env[variable] === adapterKey)
+            delete process.env[variable];
+        if (timer)
+            clearTimeout(timer);
+        // Always close both resources, even if one cleanup reports an error.
+        await Promise.allSettled([closeIPC?.(), transport?.close()]);
+        await Promise.allSettled(registrations.reverse().map(registration => registration.dispose()));
+        diagnostics.add('shutdown', 'ok');
+        diagnostics.close();
+    })();
+    const track = (registration) => {
+        if (registration)
+            registrations.push(registration);
+    };
+    try {
+        // Never use the local default after a failed or incomplete remote configuration.
+        if (key && options.gatewayURL === undefined && !options.relayAddress && !options.gatewayCA && !options.gatewayServerName) {
+            key = null;
+            warning = '请在 Plugin options 中填写 Gateway domain。';
+        }
+        if (key) {
+            try {
+                transport = await connectTransport(options, key, adapterKey, undefined, diagnostics);
+                diagnostics.add('setup', String(options.gatewayURL).trim().toLowerCase() === 'local' ? 'local' : 'remote');
+            }
+            catch (err) {
+                if (!(err instanceof PairingError))
+                    throw err;
+                warning = err.message;
+                diagnostics.add('setup', 'invalid');
+                key = null;
+            }
+        }
+        else
+            diagnostics.add('setup', 'missing');
+        if (transport) {
+            track(await ctx.shell.hook('create.before', ({ env }) => {
+                // Multiple locations can share the same managed OpenCode process.
+                for (const name of Object.keys(env))
+                    if (/^TURNGATE_LOOPBACK_[0-9a-f]{32}$/.test(name))
+                        delete env[name];
+            }));
+            process.env[variable] = adapterKey;
+        }
+        const targetURL = transport?.baseURL ?? baseURL;
+        const token = key ? deviceToken(key) : null;
+        const cache = dir && key && token ? catalogCache(dir, options, key, token) : undefined;
+        let current = await cache?.load() ?? catalog([]);
+        let cached = current.length > 0;
+        if (cached)
+            warning = '已显示缓存模型，正在更新…';
+        let variants = new Map();
+        let rows = [];
+        let prefs = new Map();
+        let connected = cached;
+        let denied = false;
+        let retrying = false;
+        let retryDelay = 1000;
+        let reloadPending = false;
+        if (dir)
+            prefs = await load(dir);
+        track(await ctx.integration.transform(editor => {
+            // OpenCode caches integrations separately from provider.reload(). A
+            // transiently empty catalog must not remove our local auth method.
+            if (!key || denied)
+                return;
+            editor.method.update({ integrationID: providerID, method: { type: 'env', names: [variable] } });
+            editor.update(providerID, item => { item.name = providerName; });
+        }));
+        track(await ctx.provider.transform(editor => {
+            rows = registerProvider(editor, openCode(current, targetURL, editor, variants), prefs, variable, current);
+            diagnostics.inventory(rows);
+        }));
+        track(await ctx.session.hook('retry', event => {
+            diagnostics.add('retry', 'disabled');
+            event.decision = { retry: false };
+        }, { providerID }));
+        async function discover() {
+            if (!key)
+                return current;
+            const response = await getJSON('/models', key, signal, fetch, targetURL);
+            if (signal.aborted)
+                return current;
+            retrying = false;
+            if ([401, 403].includes(response.status ?? 0)) {
+                denied = true;
+                cached = false;
+                connected = false;
+                await cache?.save([]);
+                warning = '网关拒绝访问，请检查设备密钥。';
+                return [];
+            }
+            try {
+                const next = catalog(response.data?.data, token ?? undefined);
+                if (!isDeepStrictEqual(current, next) || !next.length) {
+                    await cache?.save(next).catch(() => diagnostics.add('catalog', 'unavailable'));
+                }
+                cached = false;
+                denied = false;
+                connected = true;
+                const stale = response.data?.stale;
+                const failed = vendors.filter(v => Array.isArray(stale) && stale.includes(v));
+                for (const vendor of failed)
+                    diagnostics.add(vendor, 'fallback');
+                diagnostics.add('catalog', 'ok');
+                warning = failed.length ? `${failed.map(v => v === 'deepseek' ? 'DeepSeek' : v.toUpperCase()).join('、')} 目录更新失败，沿用已有模型。` : '';
+                return next;
+            }
+            catch {
+                if (response.status === undefined || response.status === 0)
+                    diagnostics.add('catalog', response.data ? 'invalid' : 'unavailable');
+                retrying = (cached || !connected) && (!response.status || response.status >= 500);
+                warning = connected ? '刷新失败，保留上次获取的模型。'
+                    : retrying ? '暂时无法读取模型，正在自动重试…' : '无法读取模型，请检查网关连接。';
+                return current;
+            }
+        }
+        async function update(action, input) {
+            if (signal.aborted)
+                throw Error('Connector closed');
+            const next = action === 'timer' || action === '/refresh' ? await discover() : current;
+            const configured = action === 'variants' ? configuredVariants(next, (await ctx.model.list()).data) : variants;
+            let saved = prefs;
+            if (action === '/edit') {
+                const changed = dir && connected && input && !(token && typeof input.name === 'string' && input.name.includes(token))
+                    ? await edit(dir, rows, input) : null;
+                if (!changed)
+                    return { connected, models: rows, error: '请检查模型、名称和上下文上限。' };
+                saved = changed;
+            }
+            else if (dir && action !== '/status' && action !== 'variants')
+                saved = await load(dir);
+            // Reloading emits model.updated too. Only changes to projected native
+            // controls should cause a second pass, never our own published models.
+            if (!signal.aborted && ((reloadPending && action !== 'variants')
+                || !isDeepStrictEqual(current, next) || !isDeepStrictEqual(prefs, saved)
+                || !isDeepStrictEqual(variants, configured))) {
+                current = next;
+                variants = configured;
+                prefs = saved;
+                const start = performance.now();
+                try {
+                    await ctx.provider.reload();
+                    reloadPending = false;
+                    diagnostics.add('reload', 'ok', 0, performance.now() - start);
+                }
+                catch (error) {
+                    // The transform has new inputs, but OpenCode can still serve the
+                    // old registry until a subsequent refresh invalidates its cache.
+                    reloadPending = true;
+                    diagnostics.add('reload', 'unavailable', 0, performance.now() - start);
+                    throw error;
+                }
+            }
+            if (!current.length)
+                diagnostics.inventory([]);
+            else if (action === 'timer' && rows.length)
+                diagnostics.inventory(rows);
+            // Resolve the lazy provider transform so the page also sees hidden rows.
+            if (connected && action.startsWith('/'))
+                await ctx.model.list();
+            return { connected, warning, models: connected ? rows : [], ...(retrying && { retrying }) };
+        }
+        let queue = Promise.resolve();
+        function run(action, input) {
+            const start = performance.now();
+            const task = queue.then(async () => {
+                if (action !== 'timer' && action !== '/refresh')
+                    return update(action, input);
+                clearTimeout(timer);
+                try {
+                    return await update(action, input);
+                }
+                finally {
+                    if (!signal.aborted) {
+                        // Spread workspace retries; never replay generation or retry rejected credentials here.
+                        const delay = retrying ? retryDelay + Math.random() * 500 : 60000;
+                        retryDelay = retrying ? Math.min(30000, retryDelay * 2) : 1000;
+                        timer = setTimeout(() => void run('timer'), delay);
+                        timer.unref();
+                    }
+                }
+            });
+            queue = task.then(result => {
+                if (action === '/edit') {
+                    const operation = typeof input?.hidden !== 'boolean' ? 'preferences'
+                        : input.id === '*' ? input.hidden ? 'hide_all' : 'show_all' : input.hidden ? 'hide' : 'show';
+                    diagnostics.add(operation, result.error ? 'invalid' : 'ok', 0, performance.now() - start, undefined, input?.id);
+                }
+                else if (action === 'timer' || action === 'sync' || action === 'variants') {
+                    diagnostics.add(action, connected ? warning ? 'fallback' : 'ok' : 'unavailable', 0, performance.now() - start);
+                }
+            }, () => {
+                if (!signal.aborted)
+                    diagnostics.add(action === '/edit' ? 'preferences' : 'catalog', 'unavailable');
+            });
+            return task;
+        }
+        const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
+        async function followModels() {
+            for await (const _ of ctx.event.subscribe({ types: ['model.updated'], signal })) {
+                if (signal.aborted)
+                    break;
+                await run('variants').catch(() => { }); // Keep the last good catalog on a failed read.
+            }
+        }
+        if (key)
+            void followModels().catch(() => { }); // The host closes the stream on unload.
+        if (dir) {
+            closeIPC = await listen(dir, async (input, path) => {
+                const body = object(input);
+                if (path === '/status' && cached) {
+                    await ctx.model.list();
+                    if (cached)
+                        return { connected, warning, models: rows, retrying: true };
+                }
+                if (path === '/activity')
+                    return usage.activity();
+                if (path === '/quotas')
+                    return usage.quotas();
+                if (path === '/today')
+                    return usage.today();
+                if (path !== '/quota')
+                    return run(path, body);
+                if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {
+                    return { ok: false, error: { message: 'Invalid quota request' } };
+                }
+                return { ok: true, data: await usage.native() };
+            });
+            // Each workspace has its own catalog. Watch the directory because the
+            // settings file is replaced atomically. Periodic discovery also resyncs.
+            const watcher = watch(dir, { signal }, (_, name) => {
+                if (!name || name === 'models.json')
+                    void run('sync');
+            });
+            watcher.on('error', () => {
+                diagnostics.add('preferences', 'unavailable');
+                watcher.close();
+            });
+        }
+        if (cached)
+            void run('timer');
+        else
+            await run('timer');
+        return cleanup;
+    }
+    catch {
+        diagnostics.add('setup', 'unavailable');
+        await cleanup();
+        throw Error('Turngate initialization failed. Check Gateway domain and API Key.');
+    }
+}
+export default { id: 'turngate-connector', setup };
