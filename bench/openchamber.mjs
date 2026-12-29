@@ -268,7 +268,9 @@ async function verify() {
   assert.equal(guest.id, 'turngate-connector');
   if (tag) {
     assert.equal(guest.source, 'git');
-    assert.equal(`${guest.origin.url}#${guest.origin.ref}`, source.url);
+    // The install response omits the origin. Read back the saved catalog row.
+    const installed = (await api('guests')).guests.find(entry => entry.id === guest.id);
+    assert.deepEqual(installed?.origin, { url: source.url.split('#')[0], ref: tag });
     assert.equal(guest.version, tag.slice(1));
     console.log('Installed from Git:', source.url, guest.version);
   }
