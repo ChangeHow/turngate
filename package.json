@@ -1,0 +1,83 @@
+{
+  "name": "turngate-connector",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Models, usage and quotas for your Turngate gateway",
+  "engines": {
+    "node": ">=24.14.0"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.10.3"
+    },
+    "contributes": {
+      "panel": {
+        "id": "turngate-connector",
+        "name": "Turngate",
+        "icon": "turngate.svg"
+      },
+      "page": {
+        "entry": "page/index.html",
+        "title": "Turngate"
+      },
+      "providerLogos": {
+        "turngate-gpt": "turngate.svg",
+        "turngate-glm": "turngate.svg",
+        "turngate-deepseek": "turngate.svg"
+      },
+      "opencodePlugin": {
+        "entry": "plugin",
+        "options": [
+          {
+            "id": "apiKey",
+            "type": "string",
+            "secret": true,
+            "label": "Device gateway key",
+            "placeholder": "Turngate gateway key",
+            "description": "The paired device key. Never enter a vendor credential."
+          },
+          {
+            "id": "relayAddress",
+            "type": "string",
+            "label": "Relay address",
+            "placeholder": "relay.example.com:443",
+            "description": "Remote mode: relay host:port. Leave all three remote fields empty for the local Host."
+          },
+          {
+            "id": "gatewayServerName",
+            "type": "string",
+            "label": "Host certificate DNS name",
+            "placeholder": "gateway.example.com",
+            "description": "The Host certificate DNS name, not the relay name. Required in remote mode."
+          },
+          {
+            "id": "gatewayCA",
+            "type": "string",
+            "label": "Host CA PEM path",
+            "placeholder": "/absolute/path/to/host-ca.pem",
+            "description": "Absolute local path to the dedicated Host CA PEM file. Required in remote mode."
+          },
+          {
+            "id": "gzip",
+            "type": "boolean",
+            "label": "Compress remote requests",
+            "default": true,
+            "description": "Compress each request independently with Zstandard or gzip, depending on Host support."
+          }
+        ]
+      },
+      "service": {
+        "entry": "service.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ]
+      },
+      "quota": {
+        "providers": []
+      }
+    }
+  }
+}
