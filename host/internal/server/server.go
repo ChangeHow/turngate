@@ -128,6 +128,11 @@ func (l *link) connect(ctx context.Context, h http.Handler) string {
 	diagnostics.Log.Print("relay connected")
 	streams, cancel := context.WithCancel(ctx)
 	srv := httpServer(streams, h)
+	if observer, ok := h.(interface {
+		ConnState(net.Conn, http.ConnState)
+	}); ok {
+		srv.ConnState = observer.ConnState
+	}
 	// The outer TLS channel authenticates Relay. The inner certificate belongs
 	// only to Host and protects every device session from the relay itself.
 	srv.Serve(tls.NewListener(streamListener{session}, l.gateway))

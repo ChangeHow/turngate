@@ -14,6 +14,62 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestCodexCacheFieldsAcrossEncodings(t *testing.T) {
+	g := benchGateway(t, "")
+	env := map[string]string{"GPT_MODELS": "gpt-6.2-astra", "CODEX_ACCESS_TOKEN": "fixture"}
+	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	body := []byte(`{"model":"gpt-6.2-astra","input":"synthetic","prompt_cache_key":"private-fixture","stream":true}`)
+	var gz bytes.Buffer
+	w := gzip.NewWriter(&gz)
+	if _, err := w.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	z, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	var baseline []byte
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		got, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Contains(got, []byte(`"prompt_cache_key":"private-fixture"`)) || r.Header.Get("Content-Encoding") != "" {
+			t.Fatal("invalid outbound body or encoding")
+		}
+		if r.Header.Get("Session-Id") != "private-fixture" || r.Header.Get("Thread-Id") != "private-fixture" ||
+			r.Header.Get("session_id") != "" || r.Header.Get("conversation_id") != "" {
+			t.Fatal("Codex session headers do not match the body cache key")
+		}
+		if baseline == nil {
+			baseline = got
+		}
+		if !bytes.Equal(got, baseline) {
+			t.Fatal("Codex request changed across encodings")
+		}
+		const data = `data: {"type":"response.completed","response":{"usage":{"input_tokens":170132,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}}}` + "\n\n"
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}
+	})
+	for _, tc := range []struct {
+		enc  string
+		data []byte
+	}{{"", body}, {"gzip", gz.Bytes()}, {"zstd", z.EncodeAll(body, nil)}} {
+		r := httptest.NewRequest("POST", "/v1/responses", bytes.NewReader(tc.data))
+		r.Header.Set("Authorization", "Bearer "+benchKey)
+		r.Header.Set("Content-Encoding", tc.enc)
+		r.Header.Set("Session-Id", "untrusted")
+		r.Header.Set("Thread-Id", "untrusted")
+		r.Header.Set("session_id", "untrusted")
+		r.Header.Set("conversation_id", "untrusted")
+		g.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	text := diagnosticText(g)
+	if !strings.Contains(text, "cached=0 cache_reported=3 cache_key_present=3 codex_session=3") || strings.Contains(text, "private-fixture") {
+		t.Fatal(text)
+	}
+}
+
 func TestModelsAdvertisesRequestEncodings(t *testing.T) {
 	g := benchGateway(t, "")
 	for _, tc := range []struct {

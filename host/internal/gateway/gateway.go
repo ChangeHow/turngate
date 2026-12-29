@@ -33,6 +33,7 @@ type routing struct {
 	discovery *modelDiscovery
 	profile   accounts.Profile
 	legacy    *accounts.LegacySource
+	quota     atomic.Pointer[codexSnapshot]
 }
 
 type gateway struct {
@@ -104,6 +105,21 @@ func readBody(req *http.Request) ([]byte, error) {
 	return b, err
 }
 
+type uploadReader struct {
+	io.ReadCloser
+	n   int64
+	err error
+}
+
+func (u *uploadReader) Read(p []byte) (int, error) {
+	n, err := u.ReadCloser.Read(p)
+	u.n += int64(n)
+	if err != nil && err != io.EOF {
+		u.err = err
+	}
+	return n, err
+}
+
 func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	start := time.Now()
 	w.Header().Set("Cache-Control", "no-store")
@@ -149,27 +165,42 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	req.Body = http.MaxBytesReader(w, req.Body, maxBody)
+	upload := &uploadReader{ReadCloser: req.Body}
+	req.Body = http.MaxBytesReader(w, upload, maxBody)
+	uploadStart := time.Now()
 	b, err := readBody(req)
+	x := transfer{start: start, upload: time.Since(uploadStart), received: upload.n, via: "local", format: "none", stage: "dispatch"}
+	if req.TLS != nil {
+		x.via = "relay"
+	}
 	var obj map[string]json.RawMessage
 	if err != nil || json.Unmarshal(b, &obj) != nil {
-		g.events.add("invalid_body", "", 400, time.Since(start))
+		kind := "invalid_body"
+		if upload.err != nil || req.Context().Err() != nil {
+			kind = "upload_interrupted"
+		}
+		g.events.record(event{kind: kind, status: 400, via: x.via, stage: "upload"}, time.Since(start), counts{}, &x)
 		http.Error(w, "invalid body", 400)
 		return
 	}
 	var model string
 	json.Unmarshal(obj["model"], &model)
-	for _, r := range g.active.Load().snapshot().Data {
+	current := g.active.Load()
+	for _, r := range current.snapshot().Data {
 		if path != "/v1"+r.Path || model != r.ID {
 			continue
 		}
 		// Identify the matched route even for a rejected request. Connector
 		// can attribute timings without inspecting an opaque model payload.
 		w.Header().Set("Turngate-Model", r.ID)
+		tier := "standard"
 		if r.Vendor == "gpt" {
-			var tier string
-			if json.Unmarshal(obj["service_tier"], &tier) == nil && (tier == "priority" || tier == "ultrafast") {
-				w.Header().Set("Turngate-Service-Tier", tier)
+			tier = requestedTier(obj)
+			switch tier {
+			case "fast":
+				w.Header().Set("Turngate-Service-Tier", "priority")
+			case "ultrafast":
+				w.Header().Set("Turngate-Service-Tier", "ultrafast")
 			}
 		}
 		upstream, err := r.adapter.request(req.Context(), obj, b)
@@ -189,12 +220,23 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
+		group := current.billingFor(r, tier, upstream)
+		if key := obj["prompt_cache_key"]; len(key) > 2 && key[0] == '"' {
+			x.cacheKey = true
+		}
+		x.codexSession = group.Provider == "codex" && upstream.Header.Get("Session-Id") != ""
 		usage := counts{Calls: 1, Bytes: int64(len(b)), Failures: 1}
 		outcome, status := "upstream_transport", 502
 		defer func() {
-			g.events.add(outcome, r.Vendor, status, time.Since(start))
-			g.stats.record(r.Vendor, usage)
+			end := time.Now()
+			failure := g.stats.record(end, group.usageKey, usage)
+			x.persist = time.Since(end)
+			if failure != "" {
+				g.events.add(failure, r.Vendor, 0, x.persist)
+			}
+			g.events.model(outcome, status, group, end.Sub(start), usage, &x)
 		}()
+		dispatch := time.Now()
 		res, err := g.client.Do(upstream)
 		if err != nil {
 			if req.Context().Err() != nil {
@@ -207,19 +249,41 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "upstream unavailable", 502)
 			return
 		}
+		x.headers = time.Since(dispatch)
 		defer res.Body.Close()
+		group.reportedPlan(res.Header.Get("X-Codex-Plan-Type"), "header")
 		status = res.StatusCode
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			x.stage = "rejected"
 			outcome = "upstream_rejected"
 			http.Error(w, "upstream rejected request", res.StatusCode)
 			return
 		}
-		w.Header().Set("Content-Type", res.Header.Get("Content-Type"))
+		contentType := res.Header.Get("Content-Type")
+		mediaType, _, _ := strings.Cut(contentType, ";")
+		sse := strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+		// Codex sometimes omits Content-Type on a successful SSE response.
+		// Fall back to the format requested by the plan, not the client's headers.
+		switch {
+		case sse:
+			x.format = "sse"
+		case strings.TrimSpace(contentType) == "" && upstream.Header.Get("Accept") == "text/event-stream":
+			contentType, sse, x.format = "text/event-stream", true, "sse_fallback"
+		default:
+			x.format = "body"
+		}
+		w.Header().Set("Content-Type", contentType)
 		w.WriteHeader(res.StatusCode)
-		if !forward(w, res.Body, strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream"), &usage, r.adapter.observe) {
+		observe := r.adapter.observe
+		if observe == nil {
+			observe = x.observeModelUsage
+		}
+		if !x.forward(w, res.Body, sse, &usage, group.observer(observe)) {
 			outcome = "interrupted"
 			if req.Context().Err() != nil {
 				outcome = "canceled"
+			} else if x.stage == "read_timeout" {
+				outcome = "timeout"
 			}
 			usage.Interrupted = 1
 			panic(http.ErrAbortHandler)
@@ -227,6 +291,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case usage.Interrupted > 0:
 			outcome = "interrupted"
+		case x.stage == "invalid_response":
+			outcome = "invalid_response"
 		case usage.Failures > 0:
 			outcome = "model_failed"
 		case usage.Measured == 0:
@@ -284,7 +350,7 @@ func NewWithCodex(env func(string) string, source codexToken) (*gateway, error) 
 	}
 	stats, err := openLedger(env("USAGE_FILE"))
 	if err != nil {
-		return nil, errors.New("usage file unavailable")
+		return nil, err
 	}
 	g.stats = stats
 	return g, nil

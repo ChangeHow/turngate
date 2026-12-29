@@ -139,19 +139,61 @@ Host 为每台设备保存一个 `0600` 文件，仅含标签、签发时间和�
 
 ## Host 用量与诊断
 
-使用本机管理命令时，`turngate usage` 查看今日和累计用量，`turngate logs` 查看最近 30 行，`turngate logs -f` 持续跟踪。设备端可在侧栏右上角[导出近 72 小时的 Connector 运行日志](../connector/README.md#导出日志)，与 Host 日志按 UTC 时间核对。
+### 按计费方式、模型和速度查询
 
-在 Host 终端设置和服务相同的 `USAGE_FILE`，执行 `./bin/turngate-host usage`。命令只读已落盘的账本，按厂商和全部设备合计，分别列出今天和历史累计的调用、失败、中断、计量次数及输入、输出、缓存 Token。缓存已计入输入，中断已计入失败。此命令无需设备 Key，也不会访问厂商。
+在 Host 本机运行 `turngate usage` 查看今日和累计的厂商汇总。自行部署时设置和服务相同的 `USAGE_FILE`。命令只读已落盘的数据，无需设备 Key，也不访问厂商。原有的 `turngate-host usage` 仍提供相同的厂商汇总。分项查询使用新版 `turngate`：
 
-Host 默认向标准错误输出连接状态和每 15 秒汇总的非空诊断窗口。可将 `GATEWAY_LOG_DIR` 指向另一个已建好的 `0700` 私有目录，保留 `host.log` 和 `host.log.1`，各至多 1 MiB。时间为 UTC。按事件、厂商和 HTTP 状态汇总次数、平均耗时和最大耗时（毫秒），不写设备标识、请求内容或厂商错误原文。
+```sh
+turngate usage --by provider
+turngate usage --provider codex --by model
+turngate usage --plan prolite --quota-week --by model
+turngate usage --provider codex --model gpt-6.1-terra --last 30m
+turngate usage --tier fast --last 24h --by model
+```
 
-`unauthorized` 表示设备鉴权失败；若同时出现 `key_store_error`，检查目录和记录权限。`upstream_rejected` 表示上游拒绝，`upstream_transport` 表示连接失败，`interrupted` 表示传输或生成中断。`quota_unavailable` 表示额度查询部分或全部不可用。`missing_usage` 表示响应结束但没有完整用量。
+- `--by provider` 区分 `codex`、`openai-api`、`glm-coding`、`glm-api` 和 `deepseek`。`--provider` 可筛选其中一种，也可用 `gpt` 或 `glm` 查看同厂商的所有计费方式。设备上仍只有一个 Turngate 分组。
+- `--by model` 在各计费方式和套餐下按基础模型 ID 汇总。`--by tier` 再拆分请求速度，指定筛选条件而省略 `--by` 时默认用这一层。`--model` 填 Host 发布的 ID；`--tier` 可选 `standard`、`fast`（`priority`）、`ultrafast` 或 `other`。速度表示请求参数，无法据此确定厂商实际调度或扣费倍率。
+- `Calls` 是已尝试提交给厂商的调用数，`Interrupted` 已包含在 `Failed` 中。`Measured` 是收到完整输入和输出计量的次数，可能包含失败或中断的调用。`Tokens = Input + Output`，`Cached` 已包含在 `Input` 中。若 `Measured < Calls`，Token 只覆盖已计量部分；分项报表中完全缺失的用量显示为 `-`。
+- `CacheHit` 是已记录的 `Cached / Input`，厂商省略缓存字段时可能偏低。历史账本无法区分未返回和明确为零，无命中记录或无输入时显示 `-`。诊断日志中的 `cache_reported` 统计最终用量包含有效缓存数的调用（含明确为零），`cache_key_present` 统计发往厂商的请求中带非空 `prompt_cache_key` 的次数。Codex 另用 `codex_session` 统计 Host 按[会话键](../protocol/README.md)设置缓存路由请求头的次数，不记录键值。
+- `--last 30m` 取最近 30 个完整分钟，按 Host 结算时刻统计。例如 21:07:20 查询覆盖 `[20:37:00, 21:07:00)`。不加时间参数时，今日和累计包含当前分钟内已经结算的调用。
+
+### 核对 Codex 周额度
+
+先在 Turngate 侧栏刷新厂商额度。Host 复用正常查询，保存最近一次成功返回的 Codex 套餐、窗口、已用百分比、重置时间和采样时间。查询失败时，侧栏仍报告不可用，报表保留上次成功快照。切换账号后先刷新，再核对采样时间。
+
+`--plan` 使用 [Codex 套餐标识](https://github.com/openai/codex/blob/main/codex-rs/tui/src/subscription.rs)：`prolite` 对应 Pro 100，`pro` 对应 Pro 200，`promax` 对应 Pro 500。`--plan unknown` 可查缺少可靠套餐信息的订阅调用。按已知套餐查询时，报表会提示排除了多少次未知套餐调用。
+
+`--quota-week` 按厂商周窗口的重置时刻倒推 7 天，仅统计该窗口开始至查询时刻之间的完整分钟。默认覆盖这段时间的所有 Codex 调用，可加 `--plan` 限定套餐，不能与 `--last` 同用。没有匹配套餐的有效周窗口时，先刷新额度；重置后还没有完整分钟时，稍后再查。
+
+调用和 Token 按这台 Host 经手的所有设备和账号汇总，同一套餐的不同账号无法拆分。根据 [OpenAI 的说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)，Pro 周额度由 ChatGPT 和 Codex 共享。快照中的百分比包含其他客户端的消耗，不随模型或速度筛选变化。Turngate 不用 Token 推算额度。
+
+### 定位慢请求和计量异常
+
+`turngate logs` 查看最近 30 行，`turngate logs -f` 持续跟踪。设备端可[导出近 72 小时的 Connector 运行日志](../connector/README.md#导出日志)，按 UTC 时间核对。Host 默认向标准错误输出连接状态和每 15 秒汇总的非空窗口。将 `GATEWAY_LOG_DIR` 指向已建好的 `0700` 私有目录后，保留 `host.log` 和 `host.log.1`，各至多 1 MiB。
+
+模型日志按结果、厂商、HTTP 状态、入口、计费方式、模型、速度和阶段分组。私有模型名在日志中记作 `custom`，私有账本按实际路由 ID 聚合。不写设备或账号标识、凭据、请求头、对话、工具参数和厂商错误原文。`count` 是该组次数，`avg_ms` 和 `max_ms` 是从 Host 进入处理到结算前的平均和最长耗时。各阶段的 `_count`、`_avg_ms`、`_max_ms` 只统计实际到达该阶段的请求。
+
+| 观察点 | 解读 |
+| --- | --- |
+| `relay_first_http`、`relay_tls_failed`、`relay_no_http` | 每条远端连接只记一次。前者包含内层 TLS 握手及首次 HTTP 活动前的等待；后两者区分握手未完成和握手后未收到 HTTP 活动 |
+| `via`、`upload`、`headers` | `local` 或 `relay` 入口；读取并解压上传体的耗时；从提交厂商请求到收到响应头的耗时 |
+| `first_write`、`first_event` | 从 Host 进入处理到首次成功写回、首个完整 SSE 数据事件写回。事件可能只是元数据，设备显示首字的时间需结合客户端判断 |
+| `write`、`slowest_write_ms`、`slowest_read_ms`、`persist` | 每次调用累计写回耗时、窗口内最慢单次写回和上游读取、用量落盘耗时。各计时可能重叠，不能直接相加 |
+| `upload_bytes`、`decoded_bytes`、`response_bytes` | 读取的请求体、解压后请求体、写回的模型响应体字节数，不含 TLS 等开销 |
+| `format=sse_fallback`、`stage`、`measured` | 上游未声明媒体类型，Host 按出站流式请求识别 SSE。结合 `terminal`、`missing_terminal`、`read_timeout` 或 `write` 判断结束位置；对照 `input`、`output`、`cached` 核对计量 |
+| `plan_source`、`plan_conflict` | 套餐来源为 `event`、`header`、`quota`、`credential` 或 `unknown`。已识别的来源互相矛盾时标记冲突，按[归类优先级](../DESIGN.md#统计一致性)结算 |
+
+`unauthorized` 表示设备鉴权失败；若同时出现 `key_store_error`，检查目录和记录权限。`upload_interrupted` 在提交厂商前发生，不计调用。`upstream_rejected` 表示厂商拒绝，`upstream_transport` 表示请求传输失败。`canceled`、`timeout` 和 `interrupted` 分别指请求取消、超时和其他中断。即使 HTTP 200，仍需区分 `model_failed`（厂商报告失败）、`invalid_response`（无法解析响应体）和 `missing_usage`（结束但缺少完整计量）。
+
+`quota_unavailable` 表示厂商额度查询不可用，`quota_snapshot_failed` 表示额度已取得但快照写入失败。用量写入失败时，`usage_totals_failed` 指向日账本，`usage_details_failed` 指向分钟汇总。先检查磁盘空间、目录权限和备份是否配套。
 
 # 撤销与回退
 
 - 目录模式：核对 `keys list` 输出后运行 `./bin/turngate-host keys revoke <ID>`。下一次请求立即失效，复用的连接也会重新鉴权。已发给厂商的请求可以继续结束。无须重启，可吊销最后一把密钥。恢复备份时避免还原已吊销的记录。
 - 静态模式：在 Host 私有环境中通过英文逗号分隔 `GATEWAY_KEYS`，每台设备一把。移除对应值后重启 Host。撤销最后一把时停止 Host 或改用空的设备目录。仅卸载客户端不会撤销密钥。
-- 更新证书或程序：先确认 `unsaved:false`、备份聚合账本并保留旧版程序和配置。等在途请求结束后再切换；正在执行的请求可能中断，Turngate 不自动重放。
+- 更新证书或程序：暂停新调用，等在途请求结束并确认 `unsaved:false`，再备份账本并保留旧版程序和配置。已发出的请求不会自动重放。
+- 升级计量：在 Host 配套更新 `turngate-host`、`turngate` 和安装校验值，受控重启 Host。Relay 无需更新。设备端无需清缓存或重新配对。旧版的日期和厂商总数保留；历史中缺失的 Token 无法补算。Connector v0.2.3 会隐藏计量不完整那天的 Token。要显示已计量部分并自动刷新，需同时更新插件。
+- 备份与回退：保持 `USAGE_FILE` 路径不变，将 `usage.json` 和相邻的 `usage.json.d/` 一起备份、一起恢复。目录权限 `0700`，文件 `0600`。目录中的 `YYYY-MM-DD.json` 保存分钟汇总，`codex.json` 保存最近一次成功的额度快照。旧版 Host 可以继续读写原日账本，回退时保留明细目录。重新升级后，缺少明细的历史差额列入 `unattributed`；无法匹配时间或分项筛选时排除并提示。
 - 退回同机：清空 Host 的 `RELAY_HOST` 并受控重启；同机设备填写 `local` 和同机密钥。远端设备应停用扩展。停用新 Relay 单元，并仅撤销为它新增的端口和 DNS 记录。保留原有服务、管理连接和账本。
 - 账本异常：保留原文件，排查磁盘空间、目录权限、文件格式和写入实例数。恢复时只使用经核对的备份，不用空文件覆盖历史数据。重启会丢失尚未落盘的计数。
 
@@ -160,3 +202,4 @@ Host 默认向标准错误输出连接状态和每 15 秒汇总的非空诊断�
 - [腾讯云轻量应用服务器实例套餐](https://cloud.tencent.com/document/product/1207/44755)：用途范围和峰值带宽。
 - [systemd-analyze](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html)：单元离线校验；以实际主机安装版本的帮助信息为准。
 - [智谱 Coding Plan 常见问题](https://docs.bigmodel.cn/cn/coding-plan/faq.md)和 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/)：套餐模型及目录查询接口。
+- [Codex 套餐显示名称](https://github.com/openai/codex/blob/main/codex-rs/tui/src/subscription.rs)和 [OpenAI Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)：套餐标识、当前名称与账号周额度的共享范围。

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,8 +11,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/ChangeHow/turngate/host/internal/diagnostics"
 )
 
 const maxObservedBody = 32 << 20
@@ -21,27 +20,39 @@ type ledger struct {
 	sync.Mutex
 	path    string
 	days    map[string]map[string]counts
+	details map[string]*detailDay
 	unsaved bool
 }
 
+// The Host and CLI surface these errors directly. Keep paths and file
+// contents out of them, including failures from the filesystem and decoder.
 func openLedger(path string) (*ledger, error) {
 	if path == "" {
 		path = ".state/usage.json"
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
+		return nil, errors.New("usage directory unavailable")
 	}
 	return readLedger(path)
 }
 
 func readLedger(path string) (*ledger, error) {
+	dates, detailErr := detailDates(path)
 	l := &ledger{path: path, days: map[string]map[string]counts{}}
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
+		// A quota refresh can create the directory before the first call.
+		// Do not initialize an empty ledger if history could be missing.
+		if detailErr != nil {
+			return nil, errors.New("cannot check private usage directory for existing history")
+		}
+		if len(dates) != 0 {
+			return nil, errors.New("missing usage ledger for existing daily aggregates")
+		}
 		return l, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.New("cannot read saved usage")
 	}
 	// Refuse unknown fields or impossible totals before a later write could
 	// silently replace incompatible or damaged history with a partial ledger.
@@ -50,19 +61,30 @@ func readLedger(path string) (*ledger, error) {
 	if decoder.Decode(&l.days) != nil || l.days == nil || decoder.Decode(new(any)) != io.EOF {
 		return nil, errors.New("invalid usage ledger")
 	}
+	// Existing totals remain available if the private directory is offline.
+	// A visible day missing from a partial restore must never be reset.
+	for _, day := range dates {
+		if l.days[day] == nil {
+			return nil, errors.New("usage breakdown has a date missing from the ledger")
+		}
+	}
 	for day, vendors := range l.days {
 		if _, err := time.Parse(time.DateOnly, day); err != nil || vendors == nil {
 			return nil, errors.New("invalid usage day")
 		}
 		for vendor, c := range vendors {
-			if vendor == "" || c.Calls < 1 || c.Measured < 0 || c.Measured > c.Calls ||
-				c.Interrupted < 0 || c.Interrupted > c.Failures || c.Failures > c.Calls ||
-				c.Cached < 0 || c.Cached > c.Input || c.Output < 0 || c.Bytes < 0 {
+			if vendor == "" || !c.valid() {
 				return nil, errors.New("invalid usage counts")
 			}
 		}
 	}
 	return l, nil
+}
+
+func (c counts) valid() bool {
+	return c.Calls > 0 && c.Measured >= 0 && c.Measured <= c.Calls &&
+		c.Interrupted >= 0 && c.Interrupted <= c.Failures && c.Failures <= c.Calls &&
+		c.Cached >= 0 && c.Cached <= c.Input && c.Output >= 0 && c.Bytes >= 0
 }
 
 func today() string { return time.Now().Format(time.DateOnly) }
@@ -72,18 +94,26 @@ func (l *ledger) snapshot() any {
 	b, _ := json.Marshal(map[string]any{"today": today(), "days": l.days, "unsaved": l.unsaved})
 	return json.RawMessage(b)
 }
-func (l *ledger) record(id string, c counts) {
+func (l *ledger) record(at time.Time, key usageKey, c counts) string {
 	l.Lock()
 	defer l.Unlock()
-	day := today()
+	day := at.Format(time.DateOnly)
 	if l.days[day] == nil {
 		l.days[day] = map[string]counts{}
 	}
-	l.days[day][id] = l.days[day][id].plus(c)
-	l.unsaved = l.persist() != nil
-	if l.unsaved {
-		diagnostics.Log.Print("usage persistence failed")
+	l.days[day][key.Vendor] = l.days[day][key.Vendor].plus(c)
+	l.addDetail(day, bucket{at.Truncate(time.Minute), key, c})
+	// Commit the backwards-compatible totals first. A crash between renames
+	// can leave unattributed usage, never extra calls in a breakdown.
+	l.unsaved = true
+	if saveJSON(l.path, l.days) != nil {
+		return "usage_totals_failed"
 	}
+	if l.saveDetails(day) != nil {
+		return "usage_details_failed"
+	}
+	l.unsaved = false
+	return ""
 }
 
 func (v counts) plus(c counts) counts {
@@ -98,14 +128,14 @@ func (v counts) plus(c counts) counts {
 	return v
 }
 
-func (l *ledger) persist() error {
-	dir := filepath.Dir(l.path)
+func saveJSON(path string, data any) error {
+	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".usage-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err := json.NewEncoder(f).Encode(l.days); err != nil {
+	if err := json.NewEncoder(f).Encode(data); err != nil {
 		f.Close()
 		return err
 	}
@@ -117,7 +147,7 @@ func (l *ledger) persist() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(f.Name(), l.path); err != nil {
+	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
 	d, err := os.Open(dir)
@@ -167,7 +197,7 @@ func terminalEvent(name string) responseState {
 // delivery ends. Calls and Bytes belong to the request handler.
 type observeUsage func(data []byte, event string, c *counts) responseState
 
-func observeModelUsage(data []byte, name string, c *counts) responseState {
+func (x *transfer) observeModelUsage(data []byte, name string, c *counts) responseState {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
 		return responseInvalid
@@ -214,15 +244,15 @@ func observeModelUsage(data []byte, name string, c *counts) responseState {
 	// Responses deltas can contain tool arguments and other partial objects.
 	// Only terminal Responses events carry authoritative usage.
 	if (e.Type == "" && (name == "" || name == "message")) || state != responseOpen {
-		c.measure(e.Usage)
+		x.measure(e.Usage, c)
 		if state != responseOpen {
-			c.measure(e.Response.Usage)
+			x.measure(e.Response.Usage, c)
 		}
 	}
 	return state
 }
 
-func (c *counts) measure(data json.RawMessage) {
+func (x *transfer) measure(data json.RawMessage, c *counts) {
 	if len(data) == 0 {
 		return
 	}
@@ -242,35 +272,70 @@ func (c *counts) measure(data json.RawMessage) {
 	}
 	// Usage describes the whole request. Repeated snapshots replace each other.
 	c.Measured, c.Input, c.Output, c.Cached = 1, *in, *out, 0
-	if cached != nil && *cached >= 0 && *cached <= *in {
+	x.cacheReported = cached != nil && *cached >= 0 && *cached <= *in
+	if x.cacheReported {
 		c.Cached = *cached
 	}
+}
+
+func (x *transfer) writeChunk(w http.ResponseWriter, flush *http.ResponseController, b []byte) bool {
+	start := time.Now()
+	n, err := w.Write(b)
+	if flush != nil && err == nil && n == len(b) {
+		err = flush.Flush()
+		if errors.Is(err, http.ErrNotSupported) {
+			err = nil
+		}
+	}
+	end := time.Now()
+	x.write += end.Sub(start)
+	x.maxWrite = max(x.maxWrite, end.Sub(start))
+	x.sent += int64(n)
+	if err != nil || n != len(b) {
+		x.stage = "write"
+		return false
+	}
+	if n > 0 && x.first == 0 {
+		x.first = end.Sub(x.start)
+	}
+	return true
 }
 
 // forward reports whether the response was delivered through a protocol
 // terminal event (or a complete non-streaming body). Vendor-declared failures
 // can be delivered successfully; counts records the model request's outcome.
-// The optional observer replaces the default model usage parser.
-func forward(w http.ResponseWriter, body io.Reader, sse bool, c *counts, observers ...observeUsage) (delivered bool) {
+func (x *transfer) forward(w http.ResponseWriter, body io.Reader, sse bool, c *counts, observe observeUsage) (delivered bool) {
 	c.Failures = 0
 	defer func() {
 		if !delivered {
 			c.Failures = 1
 		}
 	}()
-	observe := observeModelUsage
-	if len(observers) != 0 && observers[0] != nil {
-		observe = observers[0]
+	if observe == nil {
+		observe = x.observeModelUsage
 	}
+	x.stage = "read"
 	if !sse {
+		at := time.Now()
 		b, err := io.ReadAll(io.LimitReader(body, maxObservedBody+1))
-		if err != nil || len(b) > maxObservedBody {
+		x.maxRead = time.Since(at)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				x.stage = "read_timeout"
+			}
+			return false
+		}
+		if len(b) > maxObservedBody {
+			x.stage = "body_limit"
 			return false
 		}
 		state := observe(b, "", c)
-		n, err := w.Write(b)
-		if err != nil || n != len(b) {
+		if !x.writeChunk(w, nil, b) {
 			return false
+		}
+		x.stage = "complete"
+		if state == responseInvalid {
+			x.stage = "invalid_response"
 		}
 		if state == responseInvalid || state == responseFailed {
 			c.Failures = 1
@@ -281,26 +346,33 @@ func forward(w http.ResponseWriter, body io.Reader, sse bool, c *counts, observe
 	stream := eventStream{counts: c, observe: observe, firstLine: true, state: responseOpen}
 	controller := http.NewResponseController(w)
 	for {
+		at := time.Now()
 		n, err := body.Read(buf[:])
+		x.maxRead = max(x.maxRead, time.Since(at))
 		if n > 0 {
 			chunk := buf[:n]
-			written, writeErr := w.Write(chunk)
-			if writeErr == nil && written == n {
-				writeErr = controller.Flush()
-				if errors.Is(writeErr, http.ErrNotSupported) {
-					writeErr = nil
-				}
-			}
+			ok := x.writeChunk(w, controller, chunk)
 			// Vendor-reported usage is still valid if the device has gone away.
 			stream.consume(chunk)
-			if writeErr != nil || written != n {
+			if !ok {
 				return false
+			}
+			if x.firstEvent == 0 && stream.seenEvent {
+				x.firstEvent = time.Since(x.start)
 			}
 		}
 		if err != nil {
-			if err != io.EOF || stream.state == responseOpen {
+			if err != io.EOF {
+				if errors.Is(err, context.DeadlineExceeded) {
+					x.stage = "read_timeout"
+				}
 				return false
 			}
+			if stream.state == responseOpen {
+				x.stage = "missing_terminal"
+				return false
+			}
+			x.stage = "terminal"
 			if stream.state == responseFailed {
 				c.Failures = 1
 			}
@@ -316,6 +388,7 @@ type eventStream struct {
 	name              string
 	firstLine, skipLF bool
 	hasData, overflow bool
+	seenEvent         bool
 	state             responseState
 }
 
@@ -387,6 +460,7 @@ func (s *eventStream) consumeLine(line []byte) {
 
 func (s *eventStream) dispatch() {
 	if s.hasData {
+		s.seenEvent = true
 		named := terminalEvent(s.name)
 		switch {
 		case s.overflow:

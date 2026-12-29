@@ -10,7 +10,7 @@ OpenCode 原生适配器
 Connector ── TCP 数据端 ─────────→ Relay ←── TLS 1.3 + yamux ─── Host
   └────────────────── 设备密钥和模型 API 只在内层 TLS 传递 ────────┘  │
                                                                    ├─ HTTPS → 固定厂商端点
-                                                                   └─ 按日期和厂商汇总的 JSON
+                                                                   └─ 私有日账本和分钟汇总
 ```
 
 ## Connector
@@ -65,7 +65,7 @@ GPT 订阅采用 [Codex 设备码授权](https://github.com/openai/codex/blob/ma
 
 # 增加套餐
 
-1. 在 [plans.go](host/internal/gateway/plans.go) 注册工厂。配置决定凭据、模型、原生协议、固定 HTTPS 端点和必要的请求字段。相同厂商的不同计费方式在工厂内选择。每个设备只能选择 Host 公布的模型。
+1. 在 [plans.go](host/internal/gateway/plans.go) 注册工厂。配置决定凭据、模型、原生协议、固定 HTTPS 端点和必要的请求字段。相同厂商的不同计费方式在工厂内选择，设置相应的 `plan.provider`，同步更新[明细校验](host/internal/gateway/billing.go)和[报表筛选](host/internal/gateway/report.go)。每个设备只能选择 Host 公布的模型。
 2. 需要额度时，在 [quota.go](host/internal/gateway/quota.go) 增加解析器。百分比窗口和货币余额分别保留单位、重置时间和十进制精度。额度按厂商去重、并行查询，共享 6 秒超时；一家失败不阻塞其余结果。
 3. 标准 Responses 或 Chat Completions 复用 [usage.go](host/internal/gateway/usage.go) 的解析器。新用量字段由 `plan.observe` 映射为单次调用快照。适配器不写账本。
 4. 用合成上游覆盖鉴权、工具调用、失败、取消、用量及额度。新增厂商还需在 Connector 注册名称和原生适配器；同一厂商的套餐切换由 Host 处理。[第四家模拟套餐](host/internal/gateway/plans_test.go) 演示了自定义用量解析。
@@ -81,8 +81,11 @@ GPT 的两种凭据都强制 `store:false`。按 [OpenAI 的数据控制说明](
 
 - 计数边界是 Host 发起厂商模型请求。鉴权失败、未知模型及无效请求在本地结束，不计调用。厂商拒绝、网络错误或中断计一次失败。失败与用量可以同时存在。
 - HTTP 200 也可能包含失败。[智谱](https://docs.bigmodel.cn/api-reference/模型-api/对话补全.md)和 [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion) 用 `finish_reason` 报告停止原因。Host 将厂商明确报告的中断记入 `Interrupted` 和 `Failures`，内容拦截和超出上下文只记入 `Failures`。即使后面还有独立用量帧和 `[DONE]`，也保留该结果。
-- 流式响应先按收到的字节写回并刷新，再观察完整 SSE 事件。Chat 的重复用量快照相互替换；Responses 只接受终态用量。缺少输入或输出时不补零冒充已测量。`Bytes` 是设备发送的解压后请求体大小，和 VPS 账单口径不同。
-- 仅 Host 统计核心按结算日和厂商写入。单进程内串行合并、写同目录私有临时文件、同步文件、原子替换并同步目录。启动遇到不兼容字段或异常计数时停止，保留原文件。未确认写入时标记 `unsaved`；进程崩溃、强制断电或多实例同时写入没有跨进程恰好一次保证。
+- 流式响应先按收到的字节写回并刷新，再观察完整 SSE 事件。成功响应缺少媒体类型时，根据 Host 发往厂商的 `Accept` 判断是否按 SSE 转发。Chat 的重复用量快照相互替换；Responses 只接受终态用量。即使设备写入失败，仍结算该块内已经收到的用量。缺少输入或输出时不补零冒充已测量。`Bytes` 是设备发送的解压后请求体大小，和 VPS 账单口径不同。
+- [计费归类](host/internal/gateway/billing.go)绑定提交时的路由，热加载不改变在途调用的归属。`vendor` 沿用设备接口的厂商名，`provider` 标记上游计费方式。模型取 Host 命中的基础 ID，速度取请求的 `service_tier`。设备端的单一 `turngate` 分组、别名和推理强度不参与归类。
+- Codex 套餐按本次 `codex.rate_limits` 事件、`X-Codex-Plan-Type` 响应头、同一版路由最近 5 分钟的额度查询、出站凭据中的套餐声明依次判定。凭据声明仅供统计，过期或工作区不符时忽略。未识别的套餐记为 `unknown`。落盘的额度快照只供报表使用，不用于重启或切换账号后的新请求归类。
+- Host 先写兼容旧版的日账本，再写[分钟汇总](host/internal/gateway/breakdown.go)。两处都按结算时刻归档，单进程串行合并，各自通过同目录私有临时文件、同步文件、原子替换和同步目录落盘。报表按日、按厂商从总账扣除已核对的明细，差额保留为 `unattributed`，涵盖旧版、回退期间和只写完总账的调用。
+- 总账字段或计数异常、明细日期在总账缺失时拒绝启动。明细损坏或超出对应总数时拒绝合并，保留原文件。用量写入未确认时标记 `unsaved`，下一次结算重试未写完的日期。进程崩溃、强制断电或多实例同时写入没有跨进程恰好一次保证。升级、备份和诊断说明见 [Host 用量与诊断](deploy/README.md#host-用量与诊断)。
 - 一个 Session 可包含多次模型调用和工具回合。重连不依赖 Relay 保存会话，不重播中断的 POST。若厂商已处理请求但未返回完整用量，无法还原其实际扣费。
 
 # 验证边界

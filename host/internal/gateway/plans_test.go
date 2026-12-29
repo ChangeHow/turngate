@@ -74,6 +74,10 @@ func TestModelCancellation(t *testing.T) {
 	if c := g.stats.days[today()]["deepseek"]; c.Calls != 1 || c.Failures != 1 || c.Interrupted != 1 || c.Measured != 0 {
 		t.Fatalf("cancelled request: %+v", c)
 	}
+	if text := diagnosticText(g); !strings.Contains(text, "event=canceled vendor=deepseek status=200 count=1 ") ||
+		!strings.Contains(text, "via=local provider=deepseek model=custom tier=standard format=sse stage=read") {
+		t.Fatalf("unexpected cancellation diagnostics: %s", text)
+	}
 }
 
 func callGateway(g *gateway, path, key, body string) *httptest.ResponseRecorder {
@@ -150,6 +154,49 @@ func TestNewPlanThroughPublicAPI(t *testing.T) {
 type fixtureHTTP func(*http.Request) *http.Response
 
 func (f fixtureHTTP) RoundTrip(r *http.Request) (*http.Response, error) { return f(r), nil }
+
+func TestCodexSessionHeaders(t *testing.T) {
+	codex := openAI(func(k string) string {
+		if k == "CODEX_ACCESS_TOKEN" {
+			return "fixture"
+		}
+		return ""
+	})
+	base := func(string) string { return "" }
+	for _, tc := range []struct {
+		name string
+		plan plan
+		key  string
+		want string
+	}{
+		{"OpenCode affinity", codex, `"ses_fixture\u0031"`, "ses_fixture1"},
+		{"different session", codex, `"ses_other"`, "ses_other"},
+		{"maximum", codex, `"` + strings.Repeat("a", 64) + `"`, strings.Repeat("a", 64)},
+		{"absent", codex, "", ""},
+		{"empty", codex, `""`, ""},
+		{"non-string", codex, `123`, ""},
+		{"unsafe characters", codex, `"x\r\nX-Other: abc"`, ""},
+		{"oversized", codex, `"` + strings.Repeat("a", 65) + `"`, ""},
+		{"API billing", openAI(base), `"ses_fixture"`, ""},
+		{"GLM", zhipu(base), `"ses_fixture"`, ""},
+		{"DeepSeek", deepSeek(base), `"ses_fixture"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]json.RawMessage{"stream": json.RawMessage("true")}
+			if tc.key != "" {
+				body["prompt_cache_key"] = json.RawMessage(tc.key)
+			}
+			r, err := tc.plan.request(t.Context(), body, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Body.Close()
+			if r.Header.Get("Session-Id") != tc.want || r.Header.Get("Thread-Id") != tc.want || r.Header.Get("X-Other") != "" {
+				t.Error("unexpected session headers")
+			}
+		})
+	}
+}
 
 func TestPlanQuotaIsolation(t *testing.T) {
 	env := map[string]string{"GPT_MODELS": "one,two", "GLM_MODELS": "three", "DEEPSEEK_MODELS": "four", "CODEX_ACCESS_TOKEN": "a", "CODEX_ACCOUNT_ID": "account", "GLM_API_KEY": "b", "DEEPSEEK_API_KEY": "c"}
@@ -250,6 +297,36 @@ func TestLegacyQuotaAndModelAuthorization(t *testing.T) {
 	if w := callGateway(g, "/v1/responses", benchKey, body); w.Code != 503 || g.quotas(t.Context())["gpt"].Status != "unavailable" ||
 		calls.Load() != 2 || g.stats.days[today()]["gpt"].Calls != 1 {
 		t.Fatal("renewal failure retried, fell back to API billing, or changed usage")
+	}
+}
+
+func TestResponsesStreamWithoutContentType(t *testing.T) {
+	const body = `{"model":"one","stream":true}`
+	const jsonReply = `{"status":"completed","usage":{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":10}}}`
+	for _, tc := range []struct {
+		name, contentType, payload, wantType string
+		stream                               bool
+	}{
+		{"missing stream type", "", response, "text/event-stream", true},
+		{"explicit event stream", "Text/Event-Stream; charset=utf-8", response, "Text/Event-Stream; charset=utf-8", true},
+		{"explicit JSON", "application/json", jsonReply, "application/json", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := benchGateway(t, "")
+			env := map[string]string{"GPT_MODELS": "one", "OPENAI_API_KEY": "test"}
+			g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+			g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tc.contentType}},
+					Body: io.NopCloser(strings.NewReader(tc.payload))}
+			})
+			w := callGateway(g, "/v1/responses", benchKey, body)
+			if w.Code != 200 || w.Header().Get("Content-Type") != tc.wantType || w.Flushed != tc.stream || w.Body.String() != tc.payload {
+				t.Errorf("unexpected response: status=%d type=%q flushed=%t unchanged=%t", w.Code, w.Header().Get("Content-Type"), w.Flushed, w.Body.String() == tc.payload)
+			}
+			if c := g.stats.days[today()]["gpt"]; c != (counts{Calls: 1, Bytes: int64(len(body)), Measured: 1, Input: 100, Output: 2, Cached: 10}) {
+				t.Errorf("unexpected usage: %+v", c)
+			}
+		})
 	}
 }
 

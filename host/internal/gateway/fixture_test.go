@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ChangeHow/turngate/host/internal/accounts"
 	"github.com/ChangeHow/turngate/host/internal/server"
@@ -25,6 +26,19 @@ import (
 // Compiled only into the cross-process test executable. Production binaries
 // cannot change a plan's destination or enable the synthetic upstream.
 type localVendor struct{ addr string }
+
+// Preserve the production tunnel observer while counting encoded uploads.
+type fixtureGateway struct {
+	*gateway
+	zstdPosts *atomic.Int64
+}
+
+func (g fixtureGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.Header.Get("Content-Encoding") == "zstd" {
+		g.zstdPosts.Add(1)
+	}
+	g.gateway.ServeHTTP(w, r)
+}
 
 func (v localVendor) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
@@ -218,7 +232,11 @@ func TestFixtureHost(t *testing.T) {
 				json.NewEncoder(w).Encode(thinking)
 				thinkingMu.Unlock()
 			case "/backend-api/wham/usage":
-				io.WriteString(w, `{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}}}`)
+				if managed == "true" {
+					fmt.Fprintf(w, `{"plan_type":"prolite","rate_limit":{"primary_window":{"used_percent":37.5,"limit_window_seconds":604800,"reset_at":%d}}}`, time.Now().Add(72*time.Hour).Unix())
+				} else {
+					io.WriteString(w, `{"plan_type":"promax","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}}}`)
+				}
 			case "/backend-api/codex/models":
 				// The upstream lists base routes. Speed choices only exist in OpenCode.
 				io.WriteString(w, `{"models":[
@@ -272,7 +290,20 @@ func TestFixtureHost(t *testing.T) {
 			}
 			data := append(bytes.Clone(head), rest...)
 			r.Body = io.NopCloser(bytes.NewReader(rest))
-			if bytes.Contains(data, []byte("turngate-first-turn")) {
+			// Standalone generate/text calls can omit affinity. Session prompts
+			// and their tool continuations must carry it through the Host.
+			session := bytes.Contains(data, []byte("turngate-first-turn"))
+			if r.URL.Path == "/backend-api/codex/responses" {
+				var body struct {
+					CacheKey string `json:"prompt_cache_key"`
+				}
+				if json.Unmarshal(data, &body) != nil || (session && body.CacheKey == "") ||
+					r.Header.Get("Session-Id") != body.CacheKey || r.Header.Get("Thread-Id") != body.CacheKey {
+					http.Error(w, "incorrect Codex session affinity", 400)
+					return
+				}
+			}
+			if session {
 				variant := fixtureVariant(data)
 				if variant == "" {
 					http.Error(w, "invalid thinking controls", 400)
@@ -292,6 +323,11 @@ func TestFixtureHost(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
+			if r.URL.Path == "/backend-api/codex/responses" {
+				// Codex can stream events without declaring a media type.
+				// Suppress net/http's automatic text/plain detection too.
+				w.Header()["Content-Type"] = nil
+			}
 			if native {
 				if !bytes.Contains(data, []byte("turngate-first-turn")) || !bytes.Contains(data, []byte(`"role":"assistant"`)) {
 					http.Error(w, "missing history", 400)
@@ -374,15 +410,9 @@ func TestFixtureHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.client.Transport = localVendor{up.Listener.Addr().String()}
+	defer g.StartDiagnostics()()
 	defer g.WatchAccounts()()
-	// Count encodings at the TLS endpoint, before the gateway decodes the body.
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.Header.Get("Content-Encoding") == "zstd" {
-			zstdPosts.Add(1)
-		}
-		g.ServeHTTP(w, r)
-	})
-	if err := server.Run(ctx, os.Getenv, handler); err != nil {
+	if err := server.Run(ctx, os.Getenv, fixtureGateway{g, &zstdPosts}); err != nil {
 		t.Fatal(err)
 	}
 }

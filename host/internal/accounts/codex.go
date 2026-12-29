@@ -128,7 +128,8 @@ func LoginLegacy(ctx context.Context, show func(string, string)) (LegacyLogin, e
 type tokenClaims struct {
 	Account string `json:"chatgpt_account_id"`
 	Auth    struct {
-		Account string `json:"chatgpt_account_id"`
+		Account string          `json:"chatgpt_account_id"`
+		Plan    json.RawMessage `json:"chatgpt_plan_type"`
 	} `json:"https://api.openai.com/auth"`
 	Organizations []struct{ ID string } `json:"organizations"`
 	Expires       int64                 `json:"exp"`
@@ -145,6 +146,20 @@ func claims(token string) tokenClaims {
 		return tokenClaims{}
 	}
 	return c
+}
+
+// CodexPlan reads optional billing metadata from the outbound credential.
+// This never participates in authentication or selects an upstream.
+func CodexPlan(access, account string) string {
+	c := claims(access)
+	if c.Expires != 0 && c.Expires <= time.Now().Unix() ||
+		c.Auth.Account != "" && c.Account != "" && c.Auth.Account != c.Account ||
+		account != "" && cmp.Or(c.Auth.Account, c.Account) != account {
+		return ""
+	}
+	var plan string
+	json.Unmarshal(c.Auth.Plan, &plan)
+	return plan
 }
 
 func legacyTokens(tok *oauth2.Token, expected string) (LegacyLogin, error) {

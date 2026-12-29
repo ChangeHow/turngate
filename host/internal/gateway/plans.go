@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -15,9 +16,12 @@ type codexToken func(context.Context) (string, error)
 
 var errAuthorization = errors.New("upstream authorization unavailable")
 
+var codexSessionID = regexp.MustCompile(`^[\w.:-]{1,64}$`)
+
 // A plan owns the wire differences for one upstream. The gateway alone
 // dispatches requests and commits observations to the ledger.
 type plan struct {
+	provider             string
 	protocol             string
 	endpoint, credential string
 	authorize            func(*http.Request) error
@@ -117,6 +121,17 @@ func (p plan) request(ctx context.Context, obj map[string]json.RawMessage, raw [
 	if streaming {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	if p.provider == "codex" {
+		// ChatGPT routes the prompt cache by session-id. OpenCode already
+		// supplies a stable affinity in the body, including on tool turns.
+		// Never copy inbound headers or derive an ID from prompt contents.
+		var key string
+		if raw := obj["prompt_cache_key"]; len(raw) > 2 && len(raw) <= 2+6*64 &&
+			json.Unmarshal(raw, &key) == nil && codexSessionID.MatchString(key) {
+			req.Header.Set("Session-Id", key)
+			req.Header.Set("Thread-Id", key)
+		}
+	}
 	return req, nil
 }
 
@@ -125,7 +140,7 @@ func openAI(env func(string) string) plan {
 }
 
 func openAIPlan(env func(string) string, source codexToken) plan {
-	p := plan{protocol: "/responses", endpoint: "https://api.openai.com/v1/responses", credential: env("OPENAI_API_KEY")}
+	p := plan{provider: "openai-api", protocol: "/responses", endpoint: "https://api.openai.com/v1/responses", credential: env("OPENAI_API_KEY")}
 	token := env("CODEX_ACCESS_TOKEN")
 	subscription := token != "" || source != nil
 	p.prepare = func(obj map[string]json.RawMessage, stream bool) error {
@@ -150,6 +165,7 @@ func openAIPlan(env func(string) string, source codexToken) plan {
 	if !subscription {
 		return p
 	}
+	p.provider = "codex"
 	p.endpoint = "https://chatgpt.com/backend-api/codex/responses"
 	p.credential = token
 	account := env("CODEX_ACCOUNT_ID")
@@ -192,8 +208,9 @@ func chatUsage(obj map[string]json.RawMessage, stream bool) error {
 }
 
 func zhipu(env func(string) string) plan {
-	p := plan{protocol: "/chat/completions", endpoint: "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", credential: env("GLM_API_KEY"), prepare: chatUsage}
+	p := plan{provider: "glm-coding", protocol: "/chat/completions", endpoint: "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", credential: env("GLM_API_KEY"), prepare: chatUsage}
 	if env("GLM_PLAN") == "api" {
+		p.provider = "glm-api"
 		p.endpoint = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 		return p
 	}
@@ -202,7 +219,7 @@ func zhipu(env func(string) string) plan {
 }
 
 func deepSeek(env func(string) string) plan {
-	p := plan{protocol: "/chat/completions", endpoint: "https://api.deepseek.com/chat/completions", credential: env("DEEPSEEK_API_KEY"), prepare: chatUsage}
+	p := plan{provider: "deepseek", protocol: "/chat/completions", endpoint: "https://api.deepseek.com/chat/completions", credential: env("DEEPSEEK_API_KEY"), prepare: chatUsage}
 	p.allowance = quotaReader("https://api.deepseek.com/user/balance", "Bearer "+p.credential, nil, deepSeekQuota)
 	return p
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestForwardUsageStreams(t *testing.T) {
@@ -105,7 +106,7 @@ func TestForwardUsageStreams(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dst := httptest.NewRecorder()
 			c := counts{Calls: 1, Bytes: 89}
-			delivered := forward(dst, iotest.OneByteReader(strings.NewReader(tt.stream)), true, &c)
+			delivered := new(transfer).forward(dst, iotest.OneByteReader(strings.NewReader(tt.stream)), true, &c, nil)
 			tt.want.Calls, tt.want.Bytes = 1, 89
 			if delivered != tt.delivered || c != tt.want {
 				t.Fatalf("delivery and usage = %t, %+v; want %t, %+v", delivered, c, tt.delivered, tt.want)
@@ -155,7 +156,7 @@ func TestForwardNonStreamingUsage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dst := httptest.NewRecorder()
 			var c counts
-			if !forward(dst, strings.NewReader(tt.body), false, &c) || c != tt.want || dst.Body.String() != tt.body {
+			if !new(transfer).forward(dst, strings.NewReader(tt.body), false, &c, nil) || c != tt.want || dst.Body.String() != tt.body {
 				t.Fatalf("usage = %+v (want %+v); response unchanged = %t", c, tt.want, dst.Body.String() == tt.body)
 			}
 		})
@@ -173,7 +174,7 @@ func TestForwardWithUsageObserver(t *testing.T) {
 		c.Measured, c.Input = 1, 4
 		return responseComplete
 	}
-	if !forward(dst, strings.NewReader(stream), true, &c, observe) || c != (counts{Measured: 1, Input: 4}) || dst.Body.String() != stream {
+	if !new(transfer).forward(dst, strings.NewReader(stream), true, &c, observe) || c != (counts{Measured: 1, Input: 4}) || dst.Body.String() != stream {
 		t.Fatalf("unexpected forward result: %+v, %q", c, dst.Body.String())
 	}
 }
@@ -201,7 +202,7 @@ func TestForwardLargeUsageStream(t *testing.T) {
 	src := io.MultiReader(strings.NewReader(prefix), strings.NewReader(payload), strings.NewReader(suffix))
 	dst := &usageTestWriter{}
 	var c counts
-	if !forward(dst, src, true, &c) || c != (counts{Measured: 1, Input: 3, Output: 1}) || dst.bytes != len(prefix)+len(payload)+len(suffix) {
+	if !new(transfer).forward(dst, src, true, &c, nil) || c != (counts{Measured: 1, Input: 3, Output: 1}) || dst.bytes != len(prefix)+len(payload)+len(suffix) {
 		t.Fatalf("unexpected forward result: %+v, %d bytes", c, dst.bytes)
 	}
 }
@@ -209,7 +210,7 @@ func TestForwardLargeUsageStream(t *testing.T) {
 func TestForwardDeliveryFailurePreservesReportedUsage(t *testing.T) {
 	stream := "data: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
 	var c counts
-	if forward(&usageTestWriter{err: errors.New("synthetic downstream failure")}, strings.NewReader(stream), true, &c) ||
+	if new(transfer).forward(&usageTestWriter{err: errors.New("synthetic downstream failure")}, strings.NewReader(stream), true, &c, nil) ||
 		c != (counts{Failures: 1, Measured: 1, Input: 4, Output: 3}) {
 		t.Fatalf("unexpected usage after delivery failure: %+v", c)
 	}
@@ -224,14 +225,15 @@ func TestLedgerWriteRecovery(t *testing.T) {
 	if err = os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	l.record("glm", counts{Calls: 1, Failures: 1, Interrupted: 1})
+	key := usageKey{Vendor: "glm", Provider: "glm-coding", Model: "glm-5.4", Tier: "standard"}
+	l.record(time.Now(), key, counts{Calls: 1, Failures: 1, Interrupted: 1})
 	if !bytes.Contains(l.snapshot().(json.RawMessage), []byte(`"unsaved":true`)) {
 		t.Fatal("failed write hidden")
 	}
 	if err = os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	l.record("glm", counts{Calls: 1})
+	l.record(time.Now(), key, counts{Calls: 1})
 	if !bytes.Contains(l.snapshot().(json.RawMessage), []byte(`"unsaved":false`)) {
 		t.Fatal("recovery not reported")
 	}
@@ -279,17 +281,20 @@ func TestLedgerConcurrentPersistenceAndReopen(t *testing.T) {
 	// An already completed response is measured without persisting its text.
 	stream := "data: {\"type\":\"response.completed\",\"response\":{\"output\":\"private model output\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":1}}}}\n\n"
 	c := counts{Calls: 1, Bytes: 41}
-	if !forward(httptest.NewRecorder(), strings.NewReader(stream), true, &c) {
+	if !new(transfer).forward(httptest.NewRecorder(), strings.NewReader(stream), true, &c, nil) {
 		t.Fatal("synthetic response did not complete")
 	}
 	const requests = 16
 	var wg sync.WaitGroup
 	for i := 0; i < requests; i++ {
 		wg.Go(func() {
-			l.record("gpt", c)
+			l.record(time.Now(), usageKey{Vendor: "gpt", Provider: "codex", Plan: "prolite", Model: "gpt-6.1-terra", Tier: "fast"}, c)
 			b, err := os.ReadFile(path)
 			if err != nil || !json.Valid(b) {
 				t.Errorf("ledger reader saw an incomplete file: %v", err)
+			}
+			if err := (UsageOptions{By: "model"}).Print(path, io.Discard); err != nil {
+				t.Errorf("report could not reconcile concurrent writes: %v", err)
 			}
 		})
 	}
@@ -327,8 +332,12 @@ func TestLedgerConcurrentPersistenceAndReopen(t *testing.T) {
 		t.Fatalf("unexpected persisted counts or content; %d calls missing", remaining)
 	}
 	files, err := os.ReadDir(filepath.Dir(path))
-	if err != nil || len(files) != 1 || files[0].Name() != "usage.json" {
+	if err != nil || len(files) != 2 || files[0].Name() != "usage.json" || files[1].Name() != "usage.json.d" {
 		t.Fatalf("unexpected persistence files: %v (%v)", files, err)
+	}
+	rows, left, err := readDay(path+".d", state.Today, state.Days[state.Today])
+	if err != nil || len(rows) == 0 || left["gpt"] != (counts{}) {
+		t.Fatalf("concurrent model totals did not match the saved ledger: %v %v", left, err)
 	}
 	info, err := files[0].Info()
 	if err != nil || info.Mode().Perm() != 0600 {

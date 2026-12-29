@@ -59,10 +59,14 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 
 GPT 强制 `store:false`，拒绝 `background:true` 和非空托管 `conversation`；Codex 另要求 `stream:true`，补充缺失的 `instructions` 并移除 `max_output_tokens`。流式 Chat Completions 设置 `stream_options.include_usage:true`。
 
+仅对 Codex 订阅的模型请求，Host 将正文中符合 `^[A-Za-z0-9_.:-]{1,64}$` 的 `prompt_cache_key` 同时写入出站 `session-id` 和 `thread-id`，让同一会话的多轮请求使用一致的缓存路由。键缺失或不符合格式时省略这两个头。Host 不透传客户端会话头，不从提示词生成标识，不记录键值。是否命中以厂商返回的用量为准。
+
 Host 命中模型路由后设置可选响应头 `Turngate-Model: <id>`，包括命中后返回的错误。值取自路由表。GPT 请求指定 `priority` 或 `ultrafast` 时，另用 `Turngate-Service-Tier` 标记请求的速度。Connector 只对本机已校验目录中识别出的标准 ID 和速度选项关联操作耗时，不向原生适配器转发这两个头。旧 Host 缺少这些头时仍可调用和统计耗时。
+
+厂商成功响应显式声明 `text/event-stream` 时，Host 逐块转发并刷新。若 `Content-Type` 缺失或为空，且 Host 发往厂商的请求指定了 `Accept: text/event-stream`，Host 补上 `Content-Type: text/event-stream` 并以同样方式转发。显式 JSON 响应仍按完整响应体处理。两种方式都保持正文原字节。
 
 未授权返回 401。模型和协议不匹配返回 404。Host 对不可解析或超限的请求返回 400；Connector 可提前返回 413 或 415。厂商 HTTP 错误保留 4xx/5xx 状态并丢弃原错误正文，Connector 将重定向和建立连接失败归为 502。HTTP 错误携带 `X-Should-Retry: false`，会话重试钩子也拒绝重试。传输中断后不补造成功事件。
 
-部分额度查询失败不影响其他厂商。`Calls` 统计已尝试提交的模型请求，`Measured` 仅统计收到有效输入和输出用量的请求。重复的累计快照只结算一次。`unsaved` 为布尔值，指示最近一次账本写入尚未确认成功。
+部分额度查询失败不影响其他厂商。`Calls` 统计已尝试提交的模型请求，`Measured` 仅统计收到有效输入和输出用量的请求。重复的累计快照只结算一次。`unsaved` 为布尔值，指示日账本或分钟汇总仍有写入尚未确认成功。上游计费方式、套餐和模型分项只供 Host 本机报表使用，设备端用量与额度接口的字段保持不变。
 
 `Failures` 和 `Measured` 可同时计入同一次调用。Chat 的 `finish_reason` 为 `network_error`、`insufficient_system_resource` 或 `aborted` 时计一次失败和中断；`content_filter`、`sensitive` 或 `model_context_window_exceeded` 计一次失败。`length` 表示达到生成限制，不单独计为失败。Host 继续读取后续用量帧，`[DONE]` 只标记传输完成。Responses 的失败、未完成和取消均计入失败，取消同时计入中断。

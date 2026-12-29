@@ -48,13 +48,25 @@ func command(i installation) *cobra.Command {
 	}
 	root.SetOut(os.Stdout)
 	root.SetErr(os.Stderr)
+	var report gateway.UsageOptions
 	usage := &cobra.Command{
-		Use: "usage", Short: "查看今日及累计用量", Args: cobra.NoArgs,
+		Use: "usage", Short: "查看厂商、订阅、模型和速度档位的用量", Args: cobra.NoArgs,
+		Example: "  turngate usage --by provider\n  turngate usage --plan prolite --quota-week --by model\n  turngate usage --provider codex --model gpt-6.1-terra --last 30m",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			path := cmp.Or(os.Getenv("USAGE_FILE"), filepath.Join(i.dir, "usage.json"))
-			return gateway.PrintUsage(path, cmd.OutOrStdout())
+			if cmd.Flags().Changed("last") && report.Last <= 0 {
+				return errors.New("--last 必须大于零")
+			}
+			return report.Print(path, cmd.OutOrStdout())
 		},
 	}
+	usage.Flags().StringVar(&report.By, "by", "", "按 provider、model 或 tier 汇总")
+	usage.Flags().StringVar(&report.Provider, "provider", "", "筛选 codex、openai-api、glm-coding、glm-api、deepseek，或厂商 gpt、glm")
+	usage.Flags().StringVar(&report.Plan, "plan", "", "按 Codex 套餐标识筛选：prolite（Pro 100）、pro（Pro 200）、promax（Pro 500）、unknown 等")
+	usage.Flags().StringVar(&report.Model, "model", "", "筛选基础模型 ID")
+	usage.Flags().StringVar(&report.Tier, "tier", "", "筛选请求档位：standard、fast、ultrafast、other")
+	usage.Flags().DurationVar(&report.Last, "last", 0, "最近的完整分钟，例如 30m、24h")
+	usage.Flags().BoolVar(&report.QuotaWeek, "quota-week", false, "按最近一次厂商额度快照查询当前 Codex 周窗口内的完整分钟")
 	var lines int
 	var follow bool
 	logs := &cobra.Command{

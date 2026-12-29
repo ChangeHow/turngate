@@ -15,6 +15,7 @@ type window struct {
 	Used    *float64 `json:"usedPercent,omitempty"`
 	Reset   int64    `json:"resetAt,omitempty"`
 	Balance string   `json:"balance,omitempty"`
+	plan    string   // Host-only Codex billing classification
 }
 type allowance struct {
 	Status  string   `json:"status"`
@@ -30,7 +31,9 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 		name    string
 		windows []window
 	}
-	models := g.active.Load().models
+	current := g.active.Load()
+	started := time.Now()
+	models := current.models
 	ch := make(chan result, len(models))
 	pending := 0
 	for _, r := range models {
@@ -46,6 +49,7 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 		pending++
 		go func() { ch <- result{r.Vendor, read(ctx, g.client)} }()
 	}
+collect:
 	for range pending {
 		select {
 		case q := <-ch:
@@ -53,7 +57,15 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 				out[q.name] = allowance{"ok", q.windows}
 			}
 		case <-ctx.Done():
-			return out
+			break collect
+		}
+	}
+	// Do not block the other vendors' reads on disk I/O, or let a slow
+	// earlier refresh replace a newer sample after a login change.
+	if q := out["gpt"]; q.Status == "ok" {
+		g.rememberCodex(current, started, q.Windows)
+		if g.active.Load() != current {
+			out["gpt"] = allowance{Status: "unavailable"}
 		}
 	}
 	return out
@@ -100,7 +112,8 @@ func codexQuotaForAccount(b []byte, account string) []window {
 		Span  int64    `json:"limit_window_seconds"`
 	}
 	var q struct {
-		Account string `json:"account_id"`
+		Account string          `json:"account_id"`
+		Plan    json.RawMessage `json:"plan_type"`
 		Rate    struct {
 			Primary   period `json:"primary_window"`
 			Secondary period `json:"secondary_window"`
@@ -109,6 +122,8 @@ func codexQuotaForAccount(b []byte, account string) []window {
 	if json.Unmarshal(b, &q) != nil || account != "" && q.Account != "" && account != q.Account {
 		return nil
 	}
+	var plan string
+	json.Unmarshal(q.Plan, &plan)
 	var out []window
 	for i, w := range []period{q.Rate.Primary, q.Rate.Secondary} {
 		if !percent(w.Used) {
@@ -120,7 +135,7 @@ func codexQuotaForAccount(b []byte, account string) []window {
 		} else if w.Span > 0 && w.Span%3600 == 0 {
 			name = fmt.Sprintf("%dh", w.Span/3600)
 		}
-		out = append(out, window{Name: name, Used: w.Used, Reset: w.Reset * 1000})
+		out = append(out, window{Name: name, Used: w.Used, Reset: w.Reset * 1000, plan: codexPlan(plan)})
 	}
 	return out
 }
