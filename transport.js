@@ -1,0 +1,250 @@
+import { timingSafeEqual, X509Certificate } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { Agent as LocalAgent, createServer, request as localRequest } from 'node:http';
+import { Agent, request } from 'node:https';
+import { isIP } from 'node:net';
+import { isAbsolute } from 'node:path';
+import { compressor, maxBody } from './compression.js';
+import { networkFailure } from './diagnostics.js';
+import { baseURL, gatewayKey } from './gateway.js';
+const maxCallMs = 15 * 60 * 1000 + 30_000;
+const reads = new Map([
+    ['/health', 'loopback'], ['/v1/models', 'models'], ['/v1/usage', 'usage'], ['/v1/quota', 'quota'],
+]);
+const writes = new Map([['/v1/responses', 'responses'], ['/v1/chat/completions', 'chat']]);
+function dnsName(value) {
+    return value.length <= 253 && !isIP(value) && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+}
+function address(value) {
+    const match = /^(?:\[([0-9a-f:]+)\]|([a-z0-9.-]+)):(\d{1,5})$/i.exec(value);
+    const hostname = match?.[1] ?? match?.[2] ?? '';
+    const port = Number(match?.[3]);
+    if (!(port > 0 && port <= 65535) || !(isIP(hostname) || dnsName(hostname))) {
+        throw Error('Expected a relay host and port');
+    }
+    return { hostname, port };
+}
+export class PairingError extends Error {
+}
+// Only this prefix is an HTTP credential. The suffix provisions a single
+// trust anchor locally, before the first network operation.
+const paired = /^(sk-turngate-[0-9a-f]{64})\.([A-Za-z0-9_-]{1,5462})$/;
+export function deviceToken(key) {
+    return paired.exec(key)?.[1] ?? key;
+}
+function pairedDestination(value, key) {
+    const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (!name)
+        throw new PairingError('请在 Plugin options 中填写 Gateway domain。');
+    if (name === 'local') {
+        if (key.startsWith('sk-turngate-') && !/^sk-turngate-[0-9a-f]{64}$/.test(key)) {
+            throw new PairingError('远端 Key 需要填写网关域名。');
+        }
+        return;
+    }
+    const match = /^(?:https:\/\/)?([a-z0-9.-]+)(?::(\d{1,5}))?(?:\/v1)?\/?$/.exec(name);
+    const hostname = match?.[1] ?? '';
+    const port = Number(match?.[2] ?? 9175);
+    const servername = `host.${hostname}`;
+    if (!dnsName(hostname) || !dnsName(servername) || /^[0-9.]+$/.test(hostname) || port < 1 || port > 65535) {
+        throw new PairingError('请检查 Gateway domain，例如 gateway.example.com。');
+    }
+    try {
+        const encoded = paired.exec(key)?.[2];
+        if (!encoded)
+            throw Error();
+        const cert = new X509Certificate(Buffer.from(encoded, 'base64url'));
+        if (!cert.ca || !cert.verify(cert.publicKey) || cert.raw.toString('base64url') !== encoded)
+            throw Error();
+        return { hostname, port, servername, ca: cert.toString(), rejectUnauthorized: true, minVersion: 'TLSv1.3' };
+    }
+    catch {
+        throw new PairingError('请粘贴家中 Host 签发的完整远端 Key。');
+    }
+}
+function fail(res, status) {
+    if (res.headersSent || res.destroyed) {
+        res.destroy();
+        return;
+    }
+    res.writeHead(status, { 'cache-control': 'no-store', connection: 'close', 'x-should-retry': 'false' });
+    res.end();
+}
+async function payload(req, codec, zstd, signal, diagnostics) {
+    const encoding = req.headers['content-encoding'] ?? 'identity';
+    if (encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'zstd')
+        return { status: 415 };
+    const chunks = [];
+    let size = 0;
+    if (Number(req.headers['content-length']) > maxBody)
+        return { status: 413 };
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        size += chunk.length;
+        if (size > maxBody)
+            return { status: 413 };
+        chunks.push(chunk);
+    }
+    const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
+    if (codec && encoding === 'identity' && size >= 1024) {
+        const method = zstd ? 'zstd' : 'gzip';
+        const compressed = await codec.encode(raw, method, signal);
+        if (!compressed && !signal.aborted)
+            diagnostics?.add('compression', 'fallback');
+        // Any fallback happens before the only upstream POST is constructed.
+        if (compressed && compressed.length < size)
+            return { data: compressed, encoding: method };
+    }
+    return { data: raw, encoding };
+}
+async function destination(options, key) {
+    const { relayAddress = '', gatewayCA = '', gatewayServerName = '', gzip = true } = options;
+    const legacy = relayAddress !== '' || gatewayCA !== '' || gatewayServerName !== '';
+    if (options.gatewayURL !== undefined || (key.startsWith('sk-turngate-') && key.includes('.'))) {
+        if (legacy)
+            throw new PairingError('请移除旧的远端连接配置，再填写域名和 Key。');
+        return pairedDestination(options.gatewayURL, key);
+    }
+    // Keep the explicit low-level transport contract for existing clients.
+    if (!legacy)
+        return;
+    if (typeof relayAddress !== 'string' || typeof gatewayCA !== 'string' || !isAbsolute(gatewayCA)
+        || typeof gatewayServerName !== 'string' || !dnsName(gatewayServerName) || typeof gzip !== 'boolean') {
+        throw Error('Remote mode requires relayAddress, gatewayServerName and an absolute gatewayCA file');
+    }
+    const target = address(relayAddress);
+    let ca;
+    try {
+        // Use exactly one provisioned trust anchor, never the relay's trust store.
+        ca = new X509Certificate(await readFile(gatewayCA)).toString();
+    }
+    catch {
+        throw Error('Unable to read the Host certificate authority');
+    }
+    return { ...target, servername: gatewayServerName, ca, rejectUnauthorized: true, minVersion: 'TLSv1.3' };
+}
+// Native adapters always use the temporary loopback port. A client holding a
+// paired key can also call a co-located Host directly, without this adapter.
+export async function openTransport(options, key, adapterKey, codec = compressor(), diagnostics) {
+    if (!gatewayKey(key) || (adapterKey !== undefined && !gatewayKey(adapterKey)))
+        throw Error('Invalid device key');
+    const remote = await destination(options, key);
+    if (!remote && adapterKey === undefined)
+        return { baseURL, async close() { } };
+    const local = new URL(baseURL);
+    const target = remote ?? { hostname: local.hostname, port: Number(local.port) };
+    const send = remote ? request : localRequest;
+    const agentOptions = { keepAlive: true, maxFreeSockets: 8, maxSockets: 32 };
+    const agent = remote ? new Agent(agentOptions) : new LocalAgent(agentOptions);
+    const authorization = `Bearer ${deviceToken(key)}`;
+    const readAuth = Buffer.from(`Bearer ${key}`);
+    const postAuth = adapterKey ? Buffer.from(`Bearer ${adapterKey}`) : readAuth;
+    const active = new Set();
+    const compress = remote && options.gzip !== false ? codec : undefined;
+    let zstd = false;
+    const server = createServer(async (req, res) => {
+        const post = req.method === 'POST';
+        const expected = post ? postAuth : readAuth;
+        const supplied = Buffer.from(req.headers.authorization ?? '');
+        if (req.headers.origin !== undefined || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+            diagnostics?.add('loopback', 'http', 401);
+            return fail(res, 401);
+        }
+        const path = req.url ?? '';
+        const scope = post ? writes.get(path) : req.method === 'GET' && reads.get(path);
+        if (!scope) {
+            diagnostics?.add('loopback', 'http', 404);
+            return fail(res, 404);
+        }
+        const started = performance.now();
+        let outcome;
+        const controller = new AbortController();
+        active.add(controller);
+        const expire = () => {
+            outcome = 'timeout';
+            controller.abort();
+        };
+        const timeout = setTimeout(expire, maxCallMs);
+        res.once('close', () => {
+            clearTimeout(timeout);
+            active.delete(controller);
+            const status = res.headersSent ? res.statusCode : 0;
+            const result = outcome ?? (!res.writableFinished ? 'cancelled' : status >= 400 ? 'http' : 'ok');
+            diagnostics?.add(scope, result, status, performance.now() - started);
+            if (!res.writableFinished)
+                controller.abort();
+        });
+        try {
+            const headers = { authorization, 'accept-encoding': 'identity' };
+            let body;
+            if (post) {
+                const result = await payload(req, compress, zstd, controller.signal, diagnostics);
+                if ('status' in result)
+                    return fail(res, result.status);
+                body = result.data;
+                headers['content-type'] = 'application/json';
+                headers['content-length'] = String(body.length);
+                if (result.encoding !== 'identity')
+                    headers['content-encoding'] = result.encoding;
+                if (req.headers.accept)
+                    headers.accept = req.headers.accept;
+            }
+            if (controller.signal.aborted)
+                return fail(res, 504);
+            const outgoing = send({
+                ...target, agent, method: req.method, path, headers, signal: controller.signal,
+            }, incoming => {
+                const status = incoming.statusCode ?? 502;
+                if (status < 200 || status >= 300) {
+                    incoming.destroy();
+                    return fail(res, status >= 400 && status <= 599 ? status : 502);
+                }
+                if (path === '/v1/models') {
+                    const accepted = incoming.headers['accept-encoding'] ?? '';
+                    zstd = accepted.split(',').some(name => name.trim().toLowerCase() === 'zstd');
+                }
+                res.writeHead(status, {
+                    'content-type': incoming.headers['content-type'] ?? 'application/json',
+                    'cache-control': 'no-store',
+                });
+                incoming.once('error', () => {
+                    outcome ??= 'interrupted';
+                    res.destroy();
+                });
+                incoming.pipe(res);
+            });
+            outgoing.once('error', err => {
+                outcome ??= controller.signal.aborted ? 'cancelled' : networkFailure(err.code);
+                fail(res, controller.signal.aborted ? 504 : 502);
+            });
+            outgoing.setTimeout(maxCallMs, expire);
+            outgoing.end(body);
+        }
+        catch {
+            outcome ??= controller.signal.aborted ? 'cancelled' : 'network';
+            fail(res, 502);
+        }
+    });
+    server.headersTimeout = 10_000;
+    server.requestTimeout = 120_000;
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            server.off('error', reject);
+            resolve();
+        });
+    });
+    const listener = server.address();
+    if (!listener || typeof listener === 'string')
+        throw Error('Unable to bind the local Turngate transport');
+    return {
+        baseURL: `http://127.0.0.1:${listener.port}/v1`,
+        async close() {
+            const closed = new Promise(resolve => server.close(() => resolve()));
+            for (const controller of active)
+                controller.abort();
+            server.closeAllConnections();
+            agent.destroy();
+            await Promise.all([closed, codec.close()]);
+        },
+    };
+}
