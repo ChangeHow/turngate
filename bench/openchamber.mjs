@@ -329,13 +329,28 @@ async function verify() {
   const options = { apiKey: c.key, ...c.options };
   await api(path, 'PUT', { options });
   await checkState('vault configuration');
+  const cold = !tag && await c.pauseRelay();
   await api(root + '/capabilities', 'PUT', { granted });
+  if (cold) {
+    assert.deepEqual(await models(), []);
+    await waitFor('offline workspace', async () => {
+      const result = await api(root + '/service/request', 'POST', { method: 'POST', path: '/status', body: '{}' });
+      if (result.status === 503) return false;
+      assert.equal(result.status, 200);
+      return JSON.parse(result.body).retrying;
+    });
+    await cold();
+  }
   if (!split) {
     const initial = await waitFor('initial DeepSeek models', async () => {
       const items = await models();
       return items.length && items;
     });
     assert.deepEqual(initial.map(m => m.id).sort(), [ids.deepseek, 'deepseek-v4-pro']);
+    if (cold) {
+      assert.ok(initial.every(m => m.enabled && m.type === 'chat'));
+      console.log('Empty picker recovered after offline startup without manual refresh');
+    }
     const url = await adapterURL();
     const localKey = c.manage('keys', 'issue-local', 'Receipt');
     secrets.push(localKey);
@@ -391,6 +406,15 @@ async function verify() {
   await page('/edit', { id: ids.glm, hidden: true });
   await waitFor('hidden model', async () => (await models()).length === inventory.length - 1 && !(await models()).some(m => m.id === ids.glm));
   await page('/edit', { id: ids.glm, name: '', context: null });
+  if (!tag) {
+    await page('/edit', { id: '*', hidden: true });
+    await waitFor('empty picker', async () => (await models()).length === 0);
+    await page('/edit', { id: ids.gpt, hidden: false });
+    await waitFor('first visible model', async () => {
+      const items = await models();
+      return items.length === 1 && items[0].enabled && items[0].id === ids.gpt;
+    });
+  }
   await page('/edit', { id: '*', hidden: false });
   await waitFor('restored model', async () => (await models()).some(m =>
     m.id === ids.glm && m.name === glm.name && m.limit.context === glm.limit.context));
@@ -480,8 +504,21 @@ async function verify() {
   await api(path, 'PUT', { options: { apiKey: invalidKey } });
   await waitForUnload(firstURL);
   await checkState('invalid pairing');
+  const resume = !tag && await c.pauseRelay();
   await api(path, 'PUT', { options: { apiKey: c.key } });
+  if (resume) {
+    await waitFor('cached picker while offline', async () => (await models()).length === inventory.length);
+    assert.equal((await page('/status')).models.length, inventory.length);
+    await resume();
+    await waitFor('catalog reconnect', async () => !(await page('/status')).retrying);
+  }
   await waitFor('repaired pairing', async () => (await models()).length === inventory.length);
+  if (resume) {
+    assert.ok((await api('provider')).data.some(p => p.id === 'turngate' && p.activation !== 'disabled'));
+    assert.ok((await models()).every(m => m.enabled && m.type === 'chat'));
+    assert.equal((await page('/status')).connected, true);
+    console.log('Cached picker available before Relay reconnect; live catalog restored');
+  }
   const secondURL = await adapterURL();
   const repaired = await api('experimental/generate/text', 'POST', { model, prompt: 'fixture' });
   assert.ok(repaired.data.text === 'ok', 'Generation after re-pairing failed');

@@ -11,6 +11,7 @@ import { configuredVariants, openCode, providerID, providerName } from '../compa
 import { usageReader } from '../usage.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
+import { catalogCache } from './cache.js';
 import { edit, load, type Preferences } from './preferences.js';
 import type { Close, DisplayModel, ModelStatus, PluginContext, Registration, UnknownObject } from '../contracts.js';
 
@@ -30,13 +31,13 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
   const { signal } = controller;
   let transport: Awaited<ReturnType<typeof openTransport>> | undefined;
   let closeIPC: Close | undefined;
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const registrations: Registration[] = [];
   let cleanupPending: Promise<void> | undefined;
   const cleanup = (): Promise<void> => cleanupPending ??= (async () => {
     controller.abort();
     if (process.env[variable] === adapterKey) delete process.env[variable];
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     // Always close both resources, even if one cleanup reports an error.
     await Promise.allSettled([closeIPC?.(), transport?.close()]);
     await Promise.allSettled(registrations.reverse().map(registration => registration.dispose()));
@@ -71,16 +72,24 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       process.env[variable] = adapterKey;
     }
     const targetURL = transport?.baseURL ?? baseURL;
-    let current = catalog([]);
+    const token = key ? deviceToken(key) : null;
+    const cache = dir && key && token ? catalogCache(dir, options, key, token) : undefined;
+    let current = await cache?.load() ?? catalog([]);
+    let cached = current.length > 0;
+    if (cached) warning = '已显示缓存模型，正在更新…';
     let variants: ReturnType<typeof configuredVariants> = new Map();
     let rows: DisplayModel[] = [];
     let prefs: Preferences = new Map();
-    let connected = false;
+    let connected = cached;
+    let denied = false;
+    let retrying = false;
+    let retryDelay = 1000;
     let reloadPending = false;
-    const token = key ? deviceToken(key) : null;
     if (dir) prefs = await load(dir);
     track(await ctx.integration.transform(editor => {
-      if (!current.length) return;
+      // OpenCode caches integrations separately from provider.reload(). A
+      // transiently empty catalog must not remove our local auth method.
+      if (!key || denied) return;
       editor.method.update({ integrationID: providerID, method: { type: 'env', names: [variable] } });
       editor.update(providerID, item => { item.name = providerName; });
     }));
@@ -95,13 +104,23 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     async function discover() {
       if (!key) return current;
       const response = await getJSON('/models', key, signal, fetch, targetURL);
+      if (signal.aborted) return current;
+      retrying = false;
       if ([401, 403].includes(response.status ?? 0)) {
+        denied = true;
+        cached = false;
         connected = false;
+        await cache?.save([]);
         warning = '网关拒绝访问，请检查设备密钥。';
         return [];
       }
       try {
         const next = catalog(response.data?.data, token ?? undefined);
+        if (!isDeepStrictEqual(current, next) || !next.length) {
+          await cache?.save(next).catch(() => diagnostics.add('catalog', 'unavailable'));
+        }
+        cached = false;
+        denied = false;
         connected = true;
         const stale = response.data?.stale;
         const failed = vendors.filter(v => Array.isArray(stale) && stale.includes(v));
@@ -111,7 +130,9 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         return next;
       } catch {
         if (response.status === undefined || response.status === 0) diagnostics.add('catalog', response.data ? 'invalid' : 'unavailable');
-        warning = connected ? '刷新失败，保留上次获取的模型。' : '无法读取模型，请检查网关连接。';
+        retrying = (cached || !connected) && (!response.status || response.status >= 500);
+        warning = connected ? '刷新失败，保留上次获取的模型。'
+          : retrying ? '暂时无法读取模型，正在自动重试…' : '无法读取模型，请检查网关连接。';
         return current;
       }
     }
@@ -152,12 +173,26 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       else if (action === 'timer' && rows.length) diagnostics.inventory(rows);
       // Resolve the lazy provider transform so the page also sees hidden rows.
       if (connected && action.startsWith('/')) await ctx.model.list();
-      return { connected, warning, models: connected ? rows : [] };
+      return { connected, warning, models: connected ? rows : [], ...(retrying && { retrying }) };
     }
     let queue = Promise.resolve();
     function run(action: Action, input?: UnknownObject) {
       const start = performance.now();
-      const task = queue.then(() => update(action, input));
+      const task = queue.then(async () => {
+        if (action !== 'timer' && action !== '/refresh') return update(action, input);
+        clearTimeout(timer);
+        try {
+          return await update(action, input);
+        } finally {
+          if (!signal.aborted) {
+            // Spread workspace retries; never replay generation or retry rejected credentials here.
+            const delay = retrying ? retryDelay + Math.random() * 500 : 60000;
+            retryDelay = retrying ? Math.min(30000, retryDelay * 2) : 1000;
+            timer = setTimeout(() => void run('timer'), delay);
+            timer.unref();
+          }
+        }
+      });
       queue = task.then(result => {
         if (action === '/edit') {
           const operation = typeof input?.hidden !== 'boolean' ? 'preferences'
@@ -179,10 +214,13 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       }
     }
     if (key) void followModels().catch(() => {}); // The host closes the stream on unload.
-    await run('timer');
     if (dir) {
       closeIPC = await listen(dir, async (input, path) => {
         const body = object(input);
+        if (path === '/status' && cached) {
+          await ctx.model.list();
+          if (cached) return { connected, warning, models: rows, retrying: true };
+        }
         if (path === '/activity') return usage.activity();
         if (path === '/quotas') return usage.quotas();
         if (path === '/today') return usage.today();
@@ -202,8 +240,8 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         watcher.close();
       });
     }
-    timer = setInterval(() => void run('timer'), 60000);
-    timer.unref();
+    if (cached) void run('timer');
+    else await run('timer');
     return cleanup;
   } catch {
     diagnostics.add('setup', 'unavailable');

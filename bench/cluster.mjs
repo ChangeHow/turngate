@@ -130,11 +130,17 @@ export async function cluster({ production = false, via = address => address, mo
       get upstream() { return host.state.up; },
       metrics: () => relay.metrics(),
       reloadAccounts: () => host.reloadAccounts(),
-      async restartRelay() {
+      async pauseRelay() {
         const before = host.state.connected;
         await relay.stop();
-        await startRelay();
-        await eventually(() => host.state.connected > before, 'Host reconnect', 9000);
+        return async () => {
+          await startRelay();
+          await eventually(() => host.state.connected > before, 'Host reconnect', 9000);
+        };
+      },
+      async restartRelay() {
+        const resume = await this.pauseRelay();
+        await resume();
       },
       async restartHost(keys) {
         await host.stop();

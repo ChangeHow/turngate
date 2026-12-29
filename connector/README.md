@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.2` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.3` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.2
+https://github.com/ChangeHow/turngate.git#v0.2.3
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -22,7 +22,9 @@ https://github.com/ChangeHow/turngate.git#v0.2.2
 
 远端默认使用 TCP 9175。仅当部署使用其他数据端口时，在域名后加 `:端口`。插件从 Key 中读取 Host 的专用公开 CA 证书，在发送凭据前验证 TLS 1.3 和 `host.<网关域名>`。无需下载证书、指定路径或设置压缩参数。连接失败或缺少配置时不会回退到明文直连。`local` 显式选择固定回环地址 `http://127.0.0.1:9173/v1`。
 
-两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。模型列表每分钟刷新；401/403 会清空模型，暂时网络故障保留上次列表。修改 Plugin options 由宿主重新加载插件。
+两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。修改 Plugin options 由宿主重新加载插件。
+
+OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型，再在后台读取完整目录，按变化增删模型。插件在私有数据目录缓存厂商、协议路径、基础模型 ID 和输入上限。速度档位和显示偏好在本机重新应用。首次读取超时会自动重试，正常连接后每分钟更新。网络故障时保留已有列表；Host 仍逐次鉴权，目录请求返回 401 或 403 时清空对应列表和缓存。
 
 要让 CLI 和 Web 看见同一批模型及会话，在 CLI 用 [`opencode --server <URL>`](https://opencode.ai/docs/cli#background-service) 指向同一个 OpenChamber 托管服务入口，并选择相同工作目录。使用该入口原有的访问控制。单独启动的 OpenCode 进程不会自动获得此扩展的配对密钥。
 
@@ -114,7 +116,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.2 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.3 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

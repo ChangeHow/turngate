@@ -19,12 +19,12 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 
 # 在 OpenChamber 安装
 
-Connector `0.2.2` 将所有模型合并至 Turngate，支持独立刷新和日志导出。从旧版升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
+Connector `0.2.3` 缓存模型目录，首次连接失败后自动重试并恢复模型选择器。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.2` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.3` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.2
+https://github.com/ChangeHow/turngate.git#v0.2.3
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：

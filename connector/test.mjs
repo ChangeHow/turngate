@@ -819,6 +819,57 @@ async function modelWorkspaces(t, ...contexts) {
   return { close, dir, source, observed, page };
 }
 
+test('a restarted workspace shows scoped cached models before the live catalog and removes revoked access', async t => {
+  const first = transportContext(), next = transportContext();
+  const { close, page } = await modelWorkspaces(t, first.ctx);
+  assert.equal((await page('/status')).models.length, 1);
+  assert.equal((await page('/edit', { id: 'deepseek-test', name: 'Work' })).models[0].alias, 'Work');
+  await close[0]();
+  const pending = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => pending.promise);
+  const start = ctx => plugin.setup(ctx, async () => ({ baseURL, async close() {} })).then(fn => close.push(fn));
+  const ready = start(next.ctx);
+  try {
+    await t.waitFor(async () => {
+      assert.equal(close.length, 2);
+      assert.deepEqual((await next.ctx.model.list()).data.map(m => m.name), ['Work']);
+    }, { timeout: 1000 });
+    assert.equal((await page('/status')).models[0].alias, 'Work');
+  } finally {
+    pending.resolve(Response.json({ data: routes.slice(1, 2) }));
+    await ready;
+  }
+  await t.waitFor(async () => assert.deepEqual((await next.ctx.model.list()).data.map(m => m.id), ['glm-test']));
+  globalThis.fetch.mock.mockImplementation(async () => new Response(null, { status: 403 }));
+  assert.equal((await page('/refresh')).connected, false);
+  assert.deepEqual((await next.ctx.model.list()).data, []);
+  await close[1]();
+  globalThis.fetch.mock.mockImplementation(async () => { throw Error('offline'); });
+  const revoked = transportContext();
+  await start(revoked.ctx);
+  assert.deepEqual((await revoked.ctx.model.list()).data, []);
+});
+
+test('a new workspace recovers its picker after first discovery times out without a manual refresh', async t => {
+  const first = transportContext(), next = transportContext({ gatewayURL: 'local', apiKey: key + '2' });
+  const { page, close, observed } = await modelWorkspaces(t, first.ctx);
+  const fetch = globalThis.fetch;
+  let offline = true;
+  t.mock.method(globalThis, 'fetch', async (...args) => {
+    if (offline) throw new DOMException('Timeout', 'TimeoutError');
+    return fetch(...args);
+  });
+  close.push(await plugin.setup(next.ctx, async () => ({ baseURL, async close() {} })));
+  assert.deepEqual((await next.ctx.model.list()).data, []);
+  assert.equal((await page('/status')).retrying, true);
+  offline = false;
+  await t.waitFor(async () => {
+    assert.deepEqual((await next.ctx.model.list()).data.map(m => m.id), ['deepseek-test']);
+    assert.equal((await page('/status')).connected, true);
+  }, { timeout: 3000 });
+  assert.equal(observed.length, 2);
+});
+
 test('manual refresh recovers a changed picker after a temporary provider reload failure', async t => {
   const { ctx } = transportContext();
   const list = ctx.model.list;
@@ -886,6 +937,7 @@ test('model refresh and private preferences reach other workspaces and survive c
   source['/models'] = new Response('upstream details', { status: 401 });
   const revoked = await page('/refresh');
   assert.equal(revoked.connected, false);
+  assert.ok(!revoked.retrying);
   assert.deepEqual(revoked.models, []);
   assert.deepEqual(await otherModels(), []);
   assert.equal(first.methods.size, 0);

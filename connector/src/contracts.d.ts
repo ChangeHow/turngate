@@ -33,6 +33,7 @@ export interface DisplayModel {
 
 export interface ModelStatus {
   connected: boolean;
+  retrying?: boolean;
   models: DisplayModel[];
   warning?: string;
   error?: string;

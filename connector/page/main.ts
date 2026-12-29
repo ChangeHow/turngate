@@ -41,14 +41,24 @@ exportButton.onclick = async () => {
   }
 };
 
+let statusTimer: number | undefined;
+let statusDelay = 1000;
+function followRecovery() {
+  statusTimer = window.setTimeout(() => void update('/status'), statusDelay);
+  statusDelay = Math.min(8000, statusDelay * 2);
+}
+
 async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObject = {}) {
   if (modelSection.inert) return;
+  window.clearTimeout(statusTimer);
   modelSection.inert = true;
   modelSection.setAttribute('aria-busy', 'true');
   refreshModels.disabled = path !== '/edit';
-  $('message').textContent = '';
+  if (path !== '/status') $('message').textContent = '';
   try {
-    const { error, warning, connected, models } = await request(path, body);
+    const { error, warning, connected, models, retrying } = await request(path, body);
+    if (retrying) followRecovery();
+    else statusDelay = 1000;
     $('message').textContent = error || warning || '';
     if (error) return;
     $('list').hidden = !connected;
@@ -57,7 +67,11 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
     $('count').textContent = connected ? `${models.filter(m => !m.hidden).length} / ${models.length}` : '';
     if (!models.length) $('list').textContent = '网关尚未配置可用模型。';
   } catch {
-    $('message').textContent = '连接服务失败，请检查扩展权限和 OpenCode 状态后刷新。';
+    if (path === '/edit') $('message').textContent = '保存失败，请检查扩展权限和 OpenCode 状态。';
+    else {
+      $('message').textContent = '暂时无法连接扩展服务，正在自动重试…';
+      followRecovery();
+    }
   } finally {
     refreshModels.disabled = false;
     modelSection.inert = false;
