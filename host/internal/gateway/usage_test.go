@@ -118,6 +118,28 @@ func TestForwardUsageStreams(t *testing.T) {
 	}
 }
 
+func TestUnexpectedEOFAroundTerminalEvent(t *testing.T) {
+	for _, tt := range []struct {
+		name, stream string
+		delivered    bool
+		stage        string
+	}{
+		{"unterminated event", "event: response.completed\ndata: {\"type\":\"response.completed\"}\n", false, "read"},
+		{"delivered failure", "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n", true, "terminal_unexpected_eof"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := io.MultiReader(strings.NewReader(tt.stream), iotest.ErrReader(io.ErrUnexpectedEOF))
+			dst := httptest.NewRecorder()
+			var x transfer
+			var c counts
+			delivered := x.forward(dst, src, true, &c, nil)
+			if delivered != tt.delivered || x.stage != tt.stage || c.Failures != 1 || dst.Body.String() != tt.stream {
+				t.Fatalf("delivered=%t stage=%s failures=%d unchanged=%t", delivered, x.stage, c.Failures, dst.Body.String() == tt.stream)
+			}
+		})
+	}
+}
+
 func TestForwardNonStreamingUsage(t *testing.T) {
 	for _, tt := range []struct {
 		name, body string

@@ -361,23 +361,29 @@ func (x *transfer) forward(w http.ResponseWriter, body io.Reader, sse bool, c *c
 				x.firstEvent = time.Since(x.start)
 			}
 		}
-		if err != nil {
-			if err != io.EOF {
-				if errors.Is(err, context.DeadlineExceeded) {
-					x.stage = "read_timeout"
-				}
-				return false
-			}
-			if stream.state == responseOpen {
-				x.stage = "missing_terminal"
-				return false
-			}
-			x.stage = "terminal"
-			if stream.state == responseFailed {
-				c.Failures = 1
-			}
-			return true
+		if err == nil {
+			continue
 		}
+		switch {
+		case err == io.EOF && stream.state == responseOpen:
+			x.stage = "missing_terminal"
+			return false
+		case err == io.EOF:
+			x.stage = "terminal"
+		case errors.Is(err, io.ErrUnexpectedEOF) && stream.state != responseOpen:
+			// The terminal SSE event was already flushed. Losing the end
+			// of the upstream HTTP framing must not abort the reader.
+			x.stage = "terminal_unexpected_eof"
+		default:
+			if errors.Is(err, context.DeadlineExceeded) {
+				x.stage = "read_timeout"
+			}
+			return false
+		}
+		if stream.state == responseFailed {
+			c.Failures = 1
+		}
+		return true
 	}
 }
 

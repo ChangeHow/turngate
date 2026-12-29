@@ -181,6 +181,7 @@ turngate usage --tier fast --last 24h --by model
 | `write`、`slowest_write_ms`、`slowest_read_ms`、`persist` | 每次调用累计写回耗时、窗口内最慢单次写回和上游读取、用量落盘耗时。各计时可能重叠，不能直接相加 |
 | `upload_bytes`、`decoded_bytes`、`response_bytes` | 读取的请求体、解压后请求体、写回的模型响应体字节数，不含 TLS 等开销 |
 | `format=sse_fallback`、`stage`、`measured` | 上游未声明媒体类型，Host 按出站流式请求识别 SSE。结合 `terminal`、`missing_terminal`、`read_timeout` 或 `write` 判断结束位置；对照 `input`、`output`、`cached` 核对计量 |
+| `stage=terminal_unexpected_eof` | Host 已转发完整的 SSE 结束事件，随后上游 HTTP 响应意外截断。Host 正常结束下游响应，保留厂商报告的成功、失败或取消结果 |
 | `plan_source`、`plan_conflict` | 套餐来源为 `event`、`header`、`quota`、`credential` 或 `unknown`。已识别的来源互相矛盾时标记冲突，按[归类优先级](../DESIGN.md#统计一致性)结算 |
 
 `unauthorized` 表示设备鉴权失败；若同时出现 `key_store_error`，检查目录和记录权限。`upload_interrupted` 在提交厂商前发生，不计调用。`upstream_rejected` 表示厂商拒绝，`upstream_transport` 表示请求传输失败。`canceled`、`timeout` 和 `interrupted` 分别指请求取消、超时和其他中断。即使 HTTP 200，仍需区分 `model_failed`（厂商报告失败）、`invalid_response`（无法解析响应体）和 `missing_usage`（结束但缺少完整计量）。

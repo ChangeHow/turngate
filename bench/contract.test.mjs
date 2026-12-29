@@ -425,6 +425,19 @@ test('invalid inputs stay local; upstream rejection and cut streams are never re
   assert.equal((await stats(c)).requests, 3);
 });
 
+test('a complete Responses stream survives a vendor disconnect after the terminal event', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const data = body({ model: 'fixture-gpt', input: 'test', _fixture: 'cut-after-terminal' });
+  const res = await post(c, data, '/responses');
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /response\.output_text\.delta[\s\S]*event: response\.completed\ndata: .*}\n\n$/);
+  assert.equal((await stats(c)).requests, 1);
+  assert.deepEqual(total((await usage(c)).days, 'gpt'), {
+    Calls: 1, Measured: 1, Failures: 0, Interrupted: 0, Input: 100, Output: 2, Cached: 10, Bytes: data.length,
+  });
+});
+
 test('an HTTP 200 vendor interruption keeps trailing usage and survives a Host restart', async t => {
   const c = await cluster();
   t.after(c.close);
