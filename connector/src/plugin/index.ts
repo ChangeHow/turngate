@@ -38,11 +38,15 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     controller.abort();
     if (process.env[variable] === adapterKey) delete process.env[variable];
     if (timer) clearTimeout(timer);
-    // Always close both resources, even if one cleanup reports an error.
-    await Promise.allSettled([closeIPC?.(), transport?.close()]);
+    // A plugin list change replaces this instance while a native reader may
+    // still be streaming. Retire its port now, without blocking the successor.
+    const drained = Promise.allSettled([transport?.close()]);
+    await Promise.allSettled([closeIPC?.()]);
     await Promise.allSettled(registrations.reverse().map(registration => registration.dispose()));
-    diagnostics.add('shutdown', 'ok');
-    diagnostics.close();
+    void drained.then(([result]) => {
+      diagnostics.add('shutdown', result.status === 'fulfilled' ? 'ok' : 'unavailable');
+      diagnostics.close();
+    });
   })();
   const track = (registration: Registration | void): void => {
     if (registration) registrations.push(registration);

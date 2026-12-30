@@ -162,8 +162,13 @@ func fixtureVariant(data []byte) string {
 	}
 	key := body.Model + "/"
 	if body.Model == "gpt-5.4" || body.Model == "gpt-5.6-luna" || body.Model == "gpt-6.2-astra" || body.Model == "gpt-6.3-astra" {
-		if body.Store == nil || *body.Store || body.Thinking != nil || body.Effort != nil ||
-			body.Reasoning == nil || body.Reasoning.Summary != "auto" || !slices.Contains(body.Include, "reasoning.encrypted_content") {
+		if body.Store == nil || *body.Store || body.Thinking != nil || body.Effort != nil {
+			return ""
+		}
+		if body.Model == "gpt-6.3-astra" && body.Tier == "" && (body.Reasoning == nil || body.Reasoning.Effort == "") {
+			return key + "default"
+		}
+		if body.Reasoning == nil || body.Reasoning.Summary != "auto" || !slices.Contains(body.Include, "reasoning.encrypted_content") {
 			return ""
 		}
 		if body.Tier != "" {

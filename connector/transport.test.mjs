@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { createServer } from 'node:https';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
@@ -132,18 +133,19 @@ test('TLS 1.3, per-call gzip, header filtering, response bytes and shutdown', as
   await assert.rejects(fetch(baseURL + '/models', { headers }));
 });
 
-test('distinguish an adapter that stops at the final SSE event from a fully drained HTTP response', { timeout: 5000 }, async t => {
+test('distinguish stopping at the final SSE event from HTTP EOF, including during unload', { timeout: 5000 }, async t => {
   const event = 'event: response.completed\ndata: {"type":"response.completed"}\n\n';
-  const end = Promise.withResolvers(), early = Promise.withResolvers();
+  const end = Promise.withResolvers(), early = Promise.withResolvers(), retired = Promise.withResolvers();
   const diagnostics = {
     add(scope, outcome, status, elapsed, headers, model, tier) {
+      if (scope === 'drain') retired.resolve(outcome);
       if (scope !== 'responses') return;
       assert.ok(elapsed >= headers && headers >= 0);
       (tier ? early : end).resolve([outcome, status, model, tier]);
     },
   };
   let count = 0;
-  const { baseURL } = await fixture(t, (req, res) => {
+  const { baseURL, close } = await fixture(t, (req, res) => {
     req.resume();
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Turngate-Model', 'gpt-6.2-astra');
@@ -154,16 +156,72 @@ test('distinguish an adapter that stops at the final SSE event from a fully drai
   const call = () => fetch(baseURL + '/responses', { method: 'POST', headers, body: '{}' });
   assert.equal(await (await call()).text(), event);
   assert.deepEqual(await end.promise, ['ok', 200, 'gpt-6.2-astra', undefined]);
-  const stream = (await call()).body.pipeThrough(new TextDecoderStream()).getReader();
-  let text = '';
-  while (!text.endsWith('\n\n')) {
-    const { value, done } = await stream.read();
-    assert.equal(done, false);
-    text += value;
+  for (const unload of [false, true]) {
+    const stream = (await call()).body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    while (!text.endsWith('\n\n')) {
+      const { value, done } = await stream.read();
+      assert.equal(done, false);
+      text += value;
+    }
+    assert.equal(text, event);
+    if (unload) void close();
+    await stream.cancel();
+    if (unload) assert.equal(await retired.promise, 'client_closed');
+    else assert.deepEqual(await early.promise, ['client_closed', 200, 'gpt-6.2-astra', 'priority']);
   }
-  assert.equal(text, event);
-  await stream.cancel();
-  assert.deepEqual(await early.promise, ['client_closed', 200, 'gpt-6.2-astra', 'priority']);
+});
+
+test('unloading the adapter retires its port without dropping accepted POSTs', { timeout: 5000 }, async t => {
+  const waiting = Promise.withResolvers();
+  const token = 'ephemeral-loopback-token-01234567890123456789';
+  let calls = 0, streaming;
+  const first = 'data: {"type":"response.created"}\n\n';
+  const last = 'data: {"type":"response.completed"}\n\n';
+  const transport = await fixture(t, (req, res) => {
+    req.resume();
+    res.setHeader('Content-Type', 'text/event-stream');
+    if (++calls === 1) {
+      streaming = res;
+      res.write(first);
+    } else waiting.resolve(res);
+  }, false, token);
+  const call = () => fetch(transport.baseURL + '/responses', {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}',
+  });
+  const started = await call();
+  const pending = call();
+  const beforeHeaders = await waiting.promise;
+  const result = Promise.all([started.text(), pending.then(res => res.text())]);
+  const closed = transport.close();
+  await assert.rejects(call(), error => error.cause?.code === 'ECONNREFUSED');
+  streaming.end(last);
+  beforeHeaders.end(last);
+  assert.deepEqual(await result, [first + last, last]);
+  await closed;
+  assert.equal(calls, 2);
+});
+
+test('a retiring connection finishes an accepted upload but refuses a pipelined POST', { timeout: 5000 }, async t => {
+  const token = 'ephemeral-loopback-token-01234567890123456789';
+  const sent = [];
+  const { baseURL, close } = await fixture(t, async (req, res) => {
+    sent.push((await buffer(req)).toString());
+    res.end('accepted');
+  }, false, token);
+  const socket = createConnection(Number(new URL(baseURL).port), '127.0.0.1');
+  t.after(() => socket.destroy());
+  const request = `POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${token}\r\nContent-Length: 2\r\n`;
+  // Wait for the first request's headers to reach the adapter before retiring it.
+  socket.write(request + 'Expect: 100-continue\r\n\r\n');
+  const [interim] = await once(socket, 'data');
+  assert.match(interim.toString(), /^HTTP\/1\.1 100 Continue/);
+  const drained = close();
+  const reply = buffer(socket);
+  socket.write('{}' + request + '\r\n[]');
+  assert.match((await reply).toString(), /HTTP\/1\.1 200 OK[\s\S]*accepted[\s\S]*HTTP\/1\.1 503 Service Unavailable/);
+  await drained;
+  assert.deepEqual(sent, ['{}']);
 });
 
 test('only successful discovery negotiates zstd, without recompressing frames or retrying a rejected POST', async t => {

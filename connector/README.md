@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.8` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.9` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.8
+https://github.com/ChangeHow/turngate.git#v0.2.9
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -22,7 +22,7 @@ https://github.com/ChangeHow/turngate.git#v0.2.8
 
 远端默认使用 TCP 9175。仅当部署使用其他数据端口时，在域名后加 `:端口`。插件从 Key 中读取 Host 的专用公开 CA 证书，在发送凭据前验证 TLS 1.3 和 `host.<网关域名>`。无需下载证书、指定路径或设置压缩参数。连接失败或缺少配置时不会回退到明文直连。`local` 显式选择固定回环地址 `http://127.0.0.1:9173/v1`。
 
-两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。插件卸载或初始化失败时关闭传输和 IPC。修改 Plugin options 由宿主重新加载插件。
+两种模式都在插件进程内绑定 `127.0.0.1` 随机端口。模型发现、Usage 和原生适配器共享该监听。修改 Plugin options 或 OpenCode 的插件列表可能触发插件重载。从 `v0.2.9` 起，旧实例卸载时立即停止接收新请求并撤销临时令牌。只要 OpenCode 进程仍在运行，已通过鉴权的请求就可以继续到完成、主动取消或超时。从旧版升级前，请等正在生成的回复结束。
 
 OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型，再在后台读取完整目录，按变化增删模型。插件在私有数据目录缓存厂商、协议路径、基础模型 ID 和输入上限。速度档位和显示偏好在本机重新应用。首次读取超时会自动重试，正常连接后每分钟更新。网络故障时保留已有列表；Host 仍逐次鉴权，目录请求返回 401 或 403 时清空对应列表和缓存。
 
@@ -67,6 +67,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 - `inventory`：按选择器条目统计可见数、总数和模型列表，包含 Fast 和 Ultrafast。`~` 表示本机隐藏，未识别的自定义 ID 显示为 `custom`。
 - `refresh`、`hide`、`edit`、`quotas` 等：操作结果、次数及平均和最大耗时。即使 `http=200`，`result=fallback` 也表示沿用已有数据，`partial` 表示只拿到部分厂商额度，`unavailable` 表示数据不可用。`operation=storage result=dropped` 表示有记录未能写入。
 - `responses`、`chat`：HTTP 状态、总耗时和收到响应头的耗时（毫秒）。仅对新 Host 命中且在本机目录中识别的标准模型标出 ID，匹配到速度选项时带有对应后缀。响应头耗时与首个生成 Token 的时间可能不同。`client_closed` 表示客户端在 HTTP 响应结束前关闭了读取端，正常读到流式结束事件也可能触发。判断生成是否失败时请结合会话结果和 Host 统计。
+- `operation=shutdown result=draining`：插件卸载时还有模型请求。用同一 `instance` 查找 `operation=drain` 查看这些请求的最终结果；它们已经包含在 `responses` 或 `chat` 中。`shutdown result=ok` 表示旧实例已释放传输资源。
 
 运行日志不含对话、工具参数、附件、请求头、密钥、工作区路径、别名、余额或上游错误原文。分享前请检查文件内容。
 
@@ -126,7 +127,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.8 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.9 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

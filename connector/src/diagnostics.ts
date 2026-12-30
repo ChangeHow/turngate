@@ -8,13 +8,13 @@ import type { DisplayModel } from './contracts.js';
 
 // Only minute aggregates cross the storage boundary. There is deliberately
 // no general-purpose message, header, URL, alias, error or request field.
-const scopes = ['setup', 'shutdown', 'loopback', 'models', 'catalog', 'inventory', 'responses', 'chat',
+const scopes = ['setup', 'shutdown', 'drain', 'loopback', 'models', 'catalog', 'inventory', 'responses', 'chat',
   'quota', 'usage', 'gpt', 'glm', 'deepseek', 'preferences', 'compression', 'timer', 'sync', 'variants',
   'reload', 'retry', 'hide', 'show', 'hide_all', 'show_all', 'edit', 'status', 'refresh', 'activity',
   'today', 'quotas', 'native', 'export', 'storage'] as const;
 const outcomes = ['local', 'remote', 'missing', 'invalid', 'unavailable', 'unsupported', 'unsaved', 'partial', 'ok', 'http',
   'dns', 'tls', 'refused', 'reset', 'network', 'timeout', 'cancelled', 'client_closed', 'interrupted', 'fallback', 'disabled',
-  'gzip', 'zstd', 'identity', 'dropped'] as const;
+  'gzip', 'zstd', 'identity', 'dropped', 'draining'] as const;
 type Scope = typeof scopes[number];
 export type Outcome = typeof outcomes[number];
 const minute = 60_000;
@@ -106,7 +106,7 @@ export class Diagnostics {
 
   add(scope: Scope, outcome: Outcome, status = 0, elapsed = 0, headers?: number, model?: unknown, tier?: unknown) {
     let id = typeof model === 'string' && this.publicModels.has(model) ? model : '';
-    const speed = scope === 'responses' && id && responseSpeeds.find(s => s.tier === tier);
+    const speed = (scope === 'responses' || scope === 'drain') && id && responseSpeeds.find(s => s.tier === tier);
     if (speed && this.publicModels.has(id + speed.suffix)) id += speed.suffix;
     this.record(scope, outcome, status, elapsed, headers, id);
   }
@@ -158,7 +158,8 @@ export class Diagnostics {
       let text = `Turngate Connector v${version} · ${process.platform}/${process.arch} · Node ${process.version}\n` +
         `UTC ${new Date(now - retention).toISOString()} .. ${stamp} · 72h · one-minute aggregates, last observation shown\n` +
         'headers_ms: time until response headers; ~: hidden model; custom: private model ID omitted\n' +
-        'client_closed: reader closed before HTTP EOF, possibly after the final stream event\n';
+        'client_closed: reader closed before HTTP EOF, possibly after the final stream event\n' +
+        'drain: subset of model calls still active at plugin shutdown; do not add to responses/chat\n';
       const rows = this.db.prepare('SELECT * FROM runtime WHERE bucket >= ? AND last <= ? ORDER BY bucket,last,instance,scope');
       for (const row of rows.iterate(now - retention, now)) {
         text += format(row);

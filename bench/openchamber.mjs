@@ -19,6 +19,7 @@ if (tag && !/^v\d+\.\d+\.\d+$/.test(tag)) throw Error('Expected a published vMAJ
 // Published releases through v0.2.1 have separate providers and a combined
 // overview. Keep the Git install check usable against those immutable tags.
 const split = /^v0\.(?:1\.\d+|2\.[01])$/.test(tag);
+const supportsDrain = !split && !/^v0\.2\.[2-8]$/.test(tag);
 const providerFor = vendor => split ? `turngate-${vendor}` : 'turngate';
 // Use real catalog IDs with an isolated synthetic vendor and no vendor login.
 const ids = { gpt: split ? 'gpt-5.4' : 'gpt-5.6-luna', glm: 'glm-5.4', deepseek: 'deepseek-flash' };
@@ -215,9 +216,10 @@ async function verifyConfiguredVariants(templates) {
   for (const model of restored) assert.deepEqual(model.variants.map(v => v.id), expectedCatalog[model.id].variants);
 }
 
-async function adapterURL() {
+async function adapterURL(previous) {
   const provider = (await api('provider')).data.find(p => p.id === providerFor('gpt'));
-  const url = provider.settings.baseURL;
+  const url = provider?.settings?.baseURL;
+  if (previous && (!url || url === previous)) return;
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
   const probe = await fetch(url + '/models', { redirect: 'error', signal: AbortSignal.timeout(2000) });
   assert.equal(probe.status, 401);
@@ -256,7 +258,7 @@ async function sessionTurn(model, rejected = false) {
   assert.equal(step.tokens.output, gpt ? 2 : 279);
   if (gpt) assert.equal(step.tokens.cache.read, 10);
   const vendor = gpt ? 'gpt' : Object.keys(ids).find(name => ids[name] === model.id);
-  return { path, first: step.id, vendor, variant: `${model.id}/${model.variant}` };
+  return { path, first: step.id, vendor, id: model.id, variant: `${model.id}/${model.variant ?? 'default'}` };
 }
 
 async function verifySpeeds() {
@@ -303,24 +305,36 @@ async function verifyPersistent(templates, catalog) {
   console.log('Astra and Fast: native Persistent settings, session reminders, 24h budget and store:false verified');
 }
 
-async function resumeWithTool({ path, first, vendor, variant }) {
+async function resumeWithTool({ path, first, vendor, id, variant }, reload = false) {
   const counts = async () => total((await json(c.baseURL, '/usage', c.key)).days, vendor);
   const before = await counts();
   const thinkingBefore = (await thinkingStats())[variant];
-  const upgrade = !tag && vendor === 'gpt';
+  const upgrade = !tag && vendor === 'gpt' && !reload;
+  const original = reload && await adapterURL();
   const stats = async () => (await fetch(c.upstream + '/stats')).json();
   const start = await stats();
-  assert.equal((await fetch(c.upstream + '/read-next' + (upgrade ? '?pause=1' : ''), { method: 'POST' })).status, 204);
+  assert.equal((await fetch(c.upstream + '/read-next' + (upgrade || reload ? '?pause=1' : ''), { method: 'POST' })).status, 204);
   const prompt = api(`${path}/prompt`, 'POST', { text: 'turngate-second-turn' });
-  if (upgrade) {
+  if (upgrade || reload) {
     const old = await waitFor('first native tool argument fragment', async () => {
       const s = await stats();
       return s.paused && s;
     });
-    const switched = await c.upgrade();
-    await switched('draining');
+    let switched;
+    if (reload) {
+      const plugin = join(base, 'plugins/local');
+      await mkdir(plugin, { recursive: true });
+      await writeFile(join(plugin, 'index.js'), 'export default { id: "fixture-local", async setup() {} };');
+      await writeFile(join(env.OPENCODE_CONFIG_DIR, 'opencode.json'), JSON.stringify({ plugins: [plugin] }));
+      await waitFor('config reload during tool response', () => adapterURL(original));
+      await assert.rejects(fetch(original + '/models', { signal: AbortSignal.timeout(2000) }),
+        error => error.cause?.code === 'ECONNREFUSED');
+    } else {
+      switched = await c.upgrade();
+      await switched('draining');
+    }
     assert.equal((await fetch(c.upstream + '/release-tool', { method: 'POST' })).status, 204);
-    await switched('applied');
+    if (upgrade) await switched('applied');
     assert.equal(old.requests, start.requests + 1);
     assert.equal(old.vendorPID, start.vendorPID);
   }
@@ -328,8 +342,9 @@ async function resumeWithTool({ path, first, vendor, variant }) {
   await api(`experimental/${path}/wait`, 'POST');
   const { data } = await api(`${path}/message?type=assistant`);
   const steps = data.filter(s => s.id !== first);
+  assert.ok(!steps.some(s => JSON.stringify(s.error ?? '').includes('UND_ERR_SOCKET')), 'Connector interrupted a native tool stream (UND_ERR_SOCKET)');
   assert.ok(data.length === 3 && steps.length === 2, `Expected a tool and a final step for ${vendor}`);
-  assert.ok(steps.every(s => s.model.providerID === providerFor(vendor) && s.model.id === ids[vendor] && !s.retry && !s.error && !s.credentialID));
+  assert.ok(steps.every(s => s.model.providerID === providerFor(vendor) && s.model.id === id && !s.retry && !s.error && !s.credentialID));
   const parts = steps.flatMap(step => step.content);
   const tools = parts.filter(p => p.type === 'tool');
   assert.equal(tools.length, 1);
@@ -342,6 +357,10 @@ async function resumeWithTool({ path, first, vendor, variant }) {
     assert.ok(end.vendorPID > 0 && end.vendorPID !== start.vendorPID);
     assert.equal(end.requests, start.requests + 2);
     console.log('Host upgraded between native GPT tool arguments and result: two vendor calls, no session retry');
+  }
+  if (reload) {
+    assert.equal((await stats()).requests, start.requests + 2);
+    console.log('OpenCode plugin reload preserved the active stream and tool continuation without retry:', variant);
   }
   const after = await counts();
   assert.equal(after.Calls - before.Calls, 2);
@@ -606,16 +625,19 @@ async function verify() {
     console.log('Synthetic vendor verified native reasoning controls:', id, variants.map(v => v.id).join('/'));
   }));
   await verifyConfiguredVariants(all);
+  if (supportsDrain) assert.equal(await adapterURL(), secondURL, 'Editing model variants replaced the running transport');
   if (!split) {
     await verifySpeeds();
-    await verifyExport(page, [rename.name, firstURL, secondURL]);
+    if (supportsDrain) await resumeWithTool(await sessionTurn({ providerID: 'turngate', id: 'gpt-6.3-astra' }), true);
+    await verifyExport(page, [rename.name, firstURL, secondURL, await adapterURL()]);
   }
   const saved = await readFile(c.ledger, 'utf8');
   for (const marker of ['turngate-first-turn', 'turngate-second-turn', 'turngate-fixture.txt', 'turngate-file-receipt', 'turngate-reasoning-marker', 'call_1']) {
     assert.ok(!saved.includes(marker), 'Host ledger contains session or tool data');
   }
+  const activeURL = await adapterURL();
   await api(root + '/capabilities', 'PUT', { granted: [] });
-  await waitForUnload(secondURL);
+  await waitForUnload(activeURL);
   console.log('Invalid key, re-pairing and revocation verified; old listeners closed');
   const entries = await readdir(data, { recursive: true });
   assert.ok(!entries.some(file => file.endsWith('/SKILL.md')));
@@ -634,6 +656,13 @@ async function verifyExport(page, privateValues) {
     assert.ok(report.includes(`operation=${op} `), `Missing operation: ${op}`);
   }
   assert.match(report, /operation=chat result=http http=429 .*headers_avg_ms=\d+ .*model=deepseek-flash/);
+  if (supportsDrain) {
+    const instance = report.match(/instance=([a-f0-9]+) operation=shutdown result=draining /)?.[1];
+    assert.ok(instance, 'Missing in-flight plugin shutdown');
+    const retired = report.split('\n').filter(line => line.includes(`instance=${instance} `));
+    assert.ok(retired.some(line => /operation=drain result=(ok|client_closed) http=200 .*model=gpt-6\.3-astra$/.test(line)));
+    assert.ok(retired.some(line => line.includes('operation=shutdown result=ok ')));
+  }
   // The native adapter can close immediately after response.completed, before
   // HTTP EOF. Session output and successful Host settlement are checked above.
   const timings = report.split('\n').filter(line => /operation=responses result=(ok|client_closed) http=200 count=1 .*headers_avg_ms=\d+ /.test(line));

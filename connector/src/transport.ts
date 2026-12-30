@@ -143,10 +143,13 @@ export async function openTransport(
   const authorization = `Bearer ${deviceToken(key)}`;
   const readAuth = Buffer.from(`Bearer ${key}`);
   const postAuth = adapterKey ? Buffer.from(`Bearer ${adapterKey}`) : readAuth;
-  const active = new Set<AbortController>();
+  const active = new Set<ServerResponse>();
+  let closed: Promise<void> | undefined;
   const compress = remote && options.gzip !== false ? codec : undefined;
   let zstd = false;
   const server = createServer(async (req, res) => {
+    // A pipelined request can still arrive on a retiring connection.
+    if (closed) return fail(res, 503);
     const post = req.method === 'POST';
     const expected = post ? postAuth : readAuth;
     const supplied = Buffer.from(req.headers.authorization ?? '');
@@ -166,21 +169,24 @@ export async function openTransport(
     let tier: string | string[] | undefined;
     let outcome: Outcome | undefined;
     const controller = new AbortController();
-    active.add(controller);
+    active.add(res);
     const expire = () => {
       outcome = 'timeout';
       controller.abort();
+      if (!req.complete || res.headersSent) res.destroy();
     };
     const timeout = setTimeout(expire, maxCallMs);
     res.once('close', () => {
       clearTimeout(timeout);
-      active.delete(controller);
+      active.delete(res);
       const status = res.headersSent ? res.statusCode : 0;
       // Native readers may stop at the terminal SSE event before HTTP EOF.
       // A closed reader alone does not establish whether generation failed.
       const result = outcome ?? (res.writableFinished ? (status >= 400 ? 'http' : 'ok')
         : status ? 'client_closed' : 'cancelled');
-      diagnostics?.add(scope, result, status, performance.now() - started, headersMs, route, tier);
+      const elapsed = performance.now() - started;
+      diagnostics?.add(scope, result, status, elapsed, headersMs, route, tier);
+      if (closed && post) diagnostics?.add('drain', result, status, elapsed, headersMs, route, tier);
       if (!res.writableFinished) controller.abort();
     });
     try {
@@ -248,12 +254,22 @@ export async function openTransport(
   if (!listener || typeof listener === 'string') throw Error('Unable to bind the local Turngate transport');
   return {
     baseURL: `http://127.0.0.1:${listener.port}/v1`,
-    async close() {
-      const closed = new Promise<void>(resolve => server.close(() => resolve()));
-      for (const controller of active) controller.abort();
-      server.closeAllConnections();
-      agent.destroy();
-      await Promise.all([closed, codec.close()]);
+    close() {
+      if (closed) return closed;
+      // Stop admission synchronously. Already authenticated requests retain
+      // their own caller cancellation and timeout until the response ends.
+      const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+      const pending = [...active];
+      if (pending.some(res => res.req.method === 'POST')) diagnostics?.add('shutdown', 'draining');
+      // Node can report server close before the last response's close event.
+      // Destroying its upstream socket then misclassifies a reader cancellation.
+      const responses = pending.map(res => new Promise<void>(resolve => res.once('close', resolve)));
+      closed = Promise.all(responses).then(async () => {
+        server.closeAllConnections(); // Only idle or incomplete connections remain.
+        agent.destroy();
+        await Promise.all([stopped, codec.close()]);
+      });
+      return closed;
     },
   };
 }
