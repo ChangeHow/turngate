@@ -26,7 +26,7 @@ async function request<P extends PagePath>(path: P, body: UnknownObject = {}): P
   const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
   if (result.status !== 200) throw Error('Service unavailable');
   const data = JSON.parse(result.body) as PageResponses[P] & { scope?: string };
-  // The IPC bridge can switch workspaces without remounting this iframe.
+  // Drop cached readings when the gateway pairing changes.
   if (data.scope && scope && data.scope !== scope) {
     document.body.hidden = true;
     location.reload();

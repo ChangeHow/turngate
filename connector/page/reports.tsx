@@ -82,7 +82,7 @@ function Activity({ skills, sessions, dates }: Skills) {
   const [focus, set] = useState('');
   const rows = (skills ?? []).map(s => ({ ...s, total: sum(s.daily) })).sort((a, b) => b.total - a.total);
   const total = sum(rows.map(r => r.total));
-  if (!total) return <p>当前工作区自插件启动以来暂无 Skill 加载记录</p>;
+  if (!total) return <p>当前 OpenChamber 实例暂无 Skill 加载记录</p>;
   return <>
     <Bars dates={dates} columns={dates.map((_, i) => rows.map(r => r.daily[i]!))} focus={rows.findIndex(r => r.name === focus)}/>
     <div className="line"><small>Skill · 近 7 天</small><small>次数 · 占比 · 较上周</small></div>
@@ -96,7 +96,7 @@ function Activity({ skills, sessions, dates }: Skills) {
         {name === focus && <small>覆盖 {count} / {sessions} 个使用工具的会话</small>}
       </div>;
     })}
-    <small>当前工作区 · 仅统计插件本次运行期间的成功加载</small>
+    <small>当前 OpenChamber 实例 · 仅统计本次运行期间的成功加载</small>
   </>;
 }
 
@@ -107,7 +107,7 @@ export function reports(request: PageRequest) {
     let time = '';
     function render(failed: boolean) {
       root.render(<>
-        {failed && <div className="notice" role="status"><small>{saved ? `暂未更新 · 数据截至 ${time}` : '数据暂不可用'}</small>
+        {failed && <div className="notice" role="status"><small>{saved ? `暂未更新 · 数据截至 ${time}` : id === 'skills' ? 'Skill 统计暂不可用' : '数据暂不可用'}</small>
           <button className="bulk-action" onClick={() => group.refresh()}>重试</button></div>}
         {saved ? 'days' in saved ? <Report {...saved}/> : <Activity {...saved}/> : !failed && <p>正在读取…</p>}
       </>);

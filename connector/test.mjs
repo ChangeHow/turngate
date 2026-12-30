@@ -863,6 +863,52 @@ test('unsafe log storage does not break normal operations or overwrite files', a
   assert.equal(await readFile(other, 'utf8'), 'unchanged');
 });
 
+test('Agent activity survives workspace changes and is isolated to one OpenChamber instance', async () => {
+  const root = await temp();
+  const first = join(root, 'instance-one');
+  const other = join(root, 'instance-two');
+  const previousRoot = process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+  const cleanups = [];
+  async function open(dir, entry = plugin) {
+    process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
+    const { ctx, toolHooks } = transportContext({});
+    const close = await entry.setup(ctx);
+    cleanups.push(close);
+    return { close, observe: toolHooks.get('execute.after') };
+  }
+  const read = (dir, path = '/skills') => call(join(dir, 'guest-data', 'turngate-connector'), {}, path);
+  const load = { tool: 'skill', status: 'completed', sessionID: 'private-session', input: { id: 'fixture-skill' } };
+  try {
+    const original = await open(first);
+    original.observe(load);
+    const report = await read(first);
+    const { scope } = await read(first, '/week');
+    assert.equal(report.skills[0].daily.at(-1), 1);
+    const { default: secondEntry } = await import('./dist/plugin/index.js?second-location');
+    const newer = await open(first, secondEntry);
+    assert.deepEqual(await read(first), report);
+    assert.equal((await read(first, '/week')).scope, scope);
+    newer.observe(load);
+    await original.close();
+    const combined = await read(first);
+    assert.equal(combined.skills[0].daily.at(-1), 2);
+    assert.equal(combined.skills[0].sessions, 1);
+    assert.equal(combined.sessions, 1);
+    assert.ok(!JSON.stringify(combined).includes(load.sessionID));
+    await newer.close();
+    await open(first);
+    assert.deepEqual(await read(first), combined);
+    await open(other);
+    assert.deepEqual((await read(other)).skills, []);
+    assert.notEqual((await read(other, '/week')).scope, scope);
+  } finally {
+    for (const close of cleanups) await close();
+    if (previousRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
+    else process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = previousRoot;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('Usage remains available after closing either workspace and skips an orphaned IPC socket', async t => {
   const dir = await temp();
   t.after(() => rm(dir, { recursive: true, force: true }));

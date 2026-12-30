@@ -10,6 +10,7 @@ export function catalogCache(dir: string, options: UnknownObject, key: string, t
   ])).digest('hex');
   const path = join(dir, `catalog-${scope}.json`);
   return {
+    scope: path,
     async load() {
       try {
         return catalog(JSON.parse(await readFile(path, 'utf8')), token);

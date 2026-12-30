@@ -10,7 +10,7 @@ import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { usageReader } from '../usage.js';
 import { delegation } from './delegation.js';
-import { skillActivity } from './skills.js';
+import { openChamberStateFor } from './skills.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
 import { catalogCache } from './cache.js';
@@ -213,10 +213,10 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       return task;
     }
     const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
-    const activity = skillActivity();
+    const instance = dir ? openChamberStateFor(dir) : undefined;
     const delegates = delegation(ctx);
     if (key && ctx.tool.hook) track(await ctx.tool.hook('execute.before', delegates.before));
-    if (dir && ctx.tool.hook) track(await ctx.tool.hook('execute.after', activity.observe));
+    if (instance && ctx.tool.hook) track(await ctx.tool.hook('execute.after', instance.activity.observe));
     track(await ctx.tool.transform(editor => {
       function add(name: string, description: string, read: () => Promise<unknown>) {
         editor.add({
@@ -259,8 +259,8 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       }
     }
     if (key) void followEvents().catch(() => {}); // The host closes the stream on unload.
-    if (dir) {
-      const scope = randomBytes(12).toString('hex');
+    if (dir && instance) {
+      const scope = instance.pageScope(cache?.scope);
       closeIPC = await listen(dir, async (input, path) => {
         const body = object(input);
         if (path === '/status' && cached) {
@@ -269,7 +269,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         }
         if (path === '/activity') return { ...await usage.activity(), scope };
         if (path === '/week') return { ...await usage.week(), scope };
-        if (path === '/skills') return ctx.tool.hook ? { ...activity.report(), scope } : { skills: null, sessions: 0, dates: [], scope };
+        if (path === '/skills') return ctx.tool.hook ? instance.activity.report() : { skills: null, sessions: 0, dates: [] };
         if (path === '/quotas') return { ...await usage.quotas(), scope };
         if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);

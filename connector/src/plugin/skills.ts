@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { object } from '../gateway.js';
 import type { Skills } from '../contracts.js';
 
-// Workspace-local, volatile counters. Never log tool inputs or send session IDs over IPC.
+// Volatile counters. Never log tool inputs or send session IDs over IPC.
 export function skillActivity(now = () => new Date()) {
   const date = (offset = 0) => {
     const d = new Date(now());
@@ -44,4 +45,31 @@ export function skillActivity(now = () => new Date()) {
     return { dates, sessions: coverage(''), skills };
   }
   return { observe, report };
+}
+
+function openChamberState() {
+  const scopes = new Map<string | undefined, string>();
+  return {
+    activity: skillActivity(),
+    pageScope(pairing?: string) {
+      const existing = scopes.get(pairing);
+      if (existing) return existing;
+      const scope = randomUUID();
+      scopes.set(pairing, scope);
+      return scope;
+    },
+  };
+}
+
+const registry = Symbol.for('cc.changehow.turngate.openchamber.v1');
+type InstanceState = ReturnType<typeof openChamberState>;
+const instances = (globalThis as { [registry]?: Map<string, InstanceState> })[registry] ??= new Map<string, InstanceState>();
+
+// One OpenCode process serves the instance's workspaces, which can reload this module independently.
+export function openChamberStateFor(dataDirectory: string) {
+  const existing = instances.get(dataDirectory);
+  if (existing) return existing;
+  const state = openChamberState();
+  instances.set(dataDirectory, state);
+  return state;
 }
