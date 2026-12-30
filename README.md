@@ -19,12 +19,12 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 
 # 在 OpenChamber 安装
 
-Connector `0.2.4` 同步刷新每日调用和今日统计，展示部分计量的 Token、计量覆盖次数和已记录的缓存命中率。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
+Connector `0.2.5` 在 OpenCode 2.6.7 及以上支持 GPT-6.3 Astra 普通版和 Fast 的 [Persistent 档位](connector/README.md#模型族与推理档位)。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.4` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.5` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.4
+https://github.com/ChangeHow/turngate.git#v0.2.5
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：

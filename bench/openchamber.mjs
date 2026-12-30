@@ -42,7 +42,7 @@ const expectedCatalog = {
   [ids.deepseek]: { family: 'deepseek-flash', variants: ['none', 'low', 'high', 'max'], defaultVariant: 'high' },
 };
 const paired = tag !== 'v0.1.0';
-const c = await cluster({ models: ids, paired, managed: split ? false : 'reload' });
+const c = await cluster({ models: ids, paired, managed: split ? false : 'reload', upgrade: !tag });
 const invalidKey = paired ? `sk-turngate-${randomBytes(32).toString('hex')}.${c.key.split('.')[1]}` : randomBytes(32).toString('hex');
 const secrets = [c.key, invalidKey].map(value => value.split('.')[0]);
 const base = join(c.dir, 'oc');
@@ -50,6 +50,7 @@ const data = join(base, 'data');
 const chats = join(base, 'chats');
 const install = join(base, 'connector');
 const bundle = join(base, 'opencode-server');
+let serverVersion;
 const vault = join(base, 'vault-key');
 const env = {
   PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, SHELL: '/bin/sh',
@@ -78,9 +79,11 @@ async function prepare() {
     await Bun.write(join(out.assetsDir, 'manifest.json'), JSON.stringify({ version: out.serverVersion,
       mode: 'node_modules', photonWasm: out.photonWasm }));
   `;
-  execFileSync('bun', ['--eval', script], { env: { ...env, PATH: process.env.PATH }, cwd: web, stdio: 'inherit' });
-  const version = JSON.parse(await readFile(join(bundle, 'assets/manifest.json'), 'utf8')).version;
-  console.log('Managed OpenCode', version);
+  const supplied = process.env.OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR;
+  if (supplied) await cp(resolve(supplied), bundle, { recursive: true });
+  else execFileSync('bun', ['--eval', script], { env: { ...env, PATH: process.env.PATH }, cwd: web, stdio: 'inherit' });
+  serverVersion = JSON.parse(await readFile(join(bundle, 'assets/manifest.json'), 'utf8')).version;
+  console.log('Managed OpenCode', serverVersion);
   // Skip the two unrelated authoring skills normally written at startup.
   // This is confined to the test process; the checkout stays untouched.
   await writeFile(join(base, 'web-sources.mjs'), `
@@ -167,7 +170,7 @@ async function thinkingStats() {
   return result.json();
 }
 
-async function verifyConfiguredVariants() {
+async function verifyConfiguredVariants(templates) {
   const aliases = [
     { vendor: 'gpt', source: 'openai', id: 'deep', effort: 'high',
       settings: { reasoningSummary: 'auto', include: ['reasoning.encrypted_content'], store: true } },
@@ -190,6 +193,8 @@ async function verifyConfiguredVariants() {
     return aliases.every(({ vendor, source, id }) => [source, providerFor(vendor)].every(providerID =>
       data.some(model => model.id === ids[vendor] && model.providerID === providerID && model.variants.some(v => v.id === id)))) && data;
   });
+  // Exercise the installed Git package as well as local builds from v0.2.5.
+  if (!split && !/^v0\.2\.[234]$/.test(tag)) await verifyPersistent(templates, catalog);
   const before = await thinkingStats();
   for (const { vendor, id: variant, effort } of aliases) {
     const id = ids[vendor], providerID = providerFor(vendor);
@@ -272,12 +277,54 @@ async function verifySpeeds() {
   console.log('Standard, Fast and Ultrafast sessions used the same base model; Host measured 102 tokens per tier');
 }
 
+async function verifyPersistent(templates, catalog) {
+  const base = 'gpt-6.3-astra';
+  // 2.6.7 extended the native hook beyond providerID === "openai".
+  const legacy = /^2\.6\.[0-6]$/.test(serverVersion);
+  const before = total((await json(c.baseURL, '/usage', c.key)).days, 'gpt');
+  for (const [id, tier] of [[base, ''], [base + '-fast', 'priority/']]) {
+    const native = catalog.find(m => m.providerID === 'openai' && m.id === id);
+    const ids = native.variants.map(v => v.id);
+    assert.ok(ids.includes('persistent'), `Missing native preset: ${id}`);
+    const expected = legacy ? ids.filter(v => v !== 'persistent') : ids;
+    for (const list of [templates, catalog]) {
+      const model = list.find(m => m.providerID === 'turngate' && m.id === id);
+      assert.deepEqual(model.variants.map(v => v.id), expected, `${id} ${list === catalog ? 'resolved' : 'template'}`);
+    }
+    if (legacy) continue;
+    await sessionTurn({ providerID: 'turngate', id, variant: 'persistent' });
+    assert.equal((await thinkingStats())[`${base}/${tier}persistent`], 1, `Missing native Persistent controls: ${id}`);
+  }
+  if (legacy) return console.log('OpenAI-only Persistent hook: Turngate omitted the unsupported mode on both speeds');
+  const after = total((await json(c.baseURL, '/usage', c.key)).days, 'gpt');
+  assert.equal(after.Calls - before.Calls, 2);
+  assert.equal(after.Measured - before.Measured, 2);
+  assert.equal(after.Failures, before.Failures);
+  console.log('Astra and Fast: native Persistent settings, session reminders, 24h budget and store:false verified');
+}
+
 async function resumeWithTool({ path, first, vendor, variant }) {
   const counts = async () => total((await json(c.baseURL, '/usage', c.key)).days, vendor);
   const before = await counts();
   const thinkingBefore = (await thinkingStats())[variant];
-  assert.equal((await fetch(c.upstream + '/read-next', { method: 'POST' })).status, 204);
-  await api(`${path}/prompt`, 'POST', { text: 'turngate-second-turn' });
+  const upgrade = !tag && vendor === 'gpt';
+  const stats = async () => (await fetch(c.upstream + '/stats')).json();
+  const start = await stats();
+  assert.equal((await fetch(c.upstream + '/read-next' + (upgrade ? '?pause=1' : ''), { method: 'POST' })).status, 204);
+  const prompt = api(`${path}/prompt`, 'POST', { text: 'turngate-second-turn' });
+  if (upgrade) {
+    const old = await waitFor('first native tool argument fragment', async () => {
+      const s = await stats();
+      return s.paused && s;
+    });
+    const switched = await c.upgrade();
+    await switched('draining');
+    assert.equal((await fetch(c.upstream + '/release-tool', { method: 'POST' })).status, 204);
+    await switched('applied');
+    assert.equal(old.requests, start.requests + 1);
+    assert.equal(old.vendorPID, start.vendorPID);
+  }
+  await prompt;
   await api(`experimental/${path}/wait`, 'POST');
   const { data } = await api(`${path}/message?type=assistant`);
   const steps = data.filter(s => s.id !== first);
@@ -290,6 +337,12 @@ async function resumeWithTool({ path, first, vendor, variant }) {
   assert.equal(tools[0].state.status, 'completed');
   assert.equal(tools[0].state.input.path, 'turngate-fixture.txt');
   assert.ok(parts.some(p => p.type === 'text' && p.text === 'ok'.repeat(vendor === 'gpt' ? 1 : 64)));
+  if (upgrade) {
+    const end = await stats();
+    assert.ok(end.vendorPID > 0 && end.vendorPID !== start.vendorPID);
+    assert.equal(end.requests, start.requests + 2);
+    console.log('Host upgraded between native GPT tool arguments and result: two vendor calls, no session retry');
+  }
   const after = await counts();
   assert.equal(after.Calls - before.Calls, 2);
   assert.equal(after.Measured - before.Measured, 2);
@@ -542,7 +595,7 @@ async function verify() {
     }
     console.log('Synthetic vendor verified native reasoning controls:', id, variants.map(v => v.id).join('/'));
   }));
-  await verifyConfiguredVariants();
+  await verifyConfiguredVariants(all);
   if (!split) {
     await verifySpeeds();
     await verifyExport(page, [rename.name, firstURL, secondURL]);

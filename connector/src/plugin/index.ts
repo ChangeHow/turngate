@@ -94,7 +94,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       editor.update(providerID, item => { item.name = providerName; });
     }));
     track(await ctx.provider.transform(editor => {
-      rows = registerProvider(editor, openCode(current, targetURL, editor, variants), prefs, variable, current);
+      rows = registerProvider(editor, openCode(current, targetURL, editor, variants, ctx.app?.version), prefs, variable, current);
       diagnostics.inventory(rows);
     }));
     track(await ctx.session.hook('retry', event => {

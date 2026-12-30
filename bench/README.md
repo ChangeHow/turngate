@@ -290,7 +290,21 @@ GPT 五档均使用 Responses 的 `reasoning.effort`，保留自动摘要、加�
 
 该组测试使用同一 checkout 的 SDK 源码，并在测试进程跳过启动附带的创作 Skill。默认测试仅用临时凭据、回环监听和合成厂商。
 
+## Astra Persistent 与工具回合
+
+在隔离的 OpenChamber Web 中分别加载托管 OpenCode 2.6.7 和 2.6.4。[联测脚本](openchamber.mjs)核对首次注册和合并本机配置后的两份目录。2.6.7 的 GPT-6.3 Astra 普通版及 Fast 均提供 `persistent`。两场会话发往合成厂商的请求均包含原生会话提醒、24 小时时间预算、`reasoning.effort: "disabled"` 和 `store: false`，仅 Fast 使用 `service_tier: "priority"`。2.6.4 的 Turngate 两个速度选项均隐藏此档。
+
+两个版本都在 GPT 输出 `read` 工具参数期间发起 Host 升级。原会话完成文件读取，接管后的进程收到工具结果并返回最终回答。合成厂商每轮只收到预期的两次调用，未发生会话重试。
+
 ## Host 流式计量与升级兼容
+
+[跨进程升级测试](contract.test.mjs)在工具参数传到一半时启动升级，另一条请求仍可完成。放行工具流后，最终交接期间到达的 POST 在原 TLS 连接上等待新进程。第二次升级期间主动取消一个流。两次升级共提交 5 次，合成厂商收到 5 次，账本中 4 次已计量、1 次取消，日账本与分钟明细一致。另一次静默演练中，Relay 连续 13.5 秒上下行均增加 0 字节，原工具流仍由原进程处理；终态后才切换，3 次调用全部计量，隧道断开 0 次。
+
+另用开启 Go 竞态检测的入口和处理进程连续升级 4 次，同时从回环和 Relay 发送模型请求，读取目录、额度、账本和配置回执。132 次模型提交对应 132 次合成厂商调用、132 次计量，64 次并发读取成功。7 条设备 TLS 连接均保持，账本与磁盘一致，未检测到数据竞争。
+
+故障演练覆盖无效候选、用量未落盘、交接时无法重读账本和接管超时。候选阻塞时，原进程在 Connector 的 8 秒读取期限内接回目录查询和模型提交。排队期间取消或撤权的请求没有到达厂商。单独强制结束已接管的进程时，入口退出；重启后保留已落盘用量，未重放中断的 POST。
+
+另在临时安装目录中用普通构建和开启竞态检测的构建验证 `turngate upgrade`。测试替代了 `launchctl` 的进程查询和信号发送，使用 `exec` 启动器、模拟钥匙串和合成厂商。旧 Host 在发信号前被拒绝；升级、重启、用备份回退、再次重启后，6 次调用全部计量。按可执行文件 inode 和 SHA-256 核对运行版本及备份。此项未操作系统 LaunchAgent 或线上网关。
 
 [跨进程测试](contract.test.mjs)让合成 Codex 上游省略 `Content-Type`，在发出第一段工具参数后暂停。Connector 在放行终态前已收到参数，此时账本仍为 0 次。放行后 Host 结算 1 次，输入 19、输出 4、缓存命中 12；诊断中收到 `sse_fallback` 和首次 HTTP 活动记录。
 
@@ -335,6 +349,8 @@ OpenCode 输入加缓存读取、输出加推理后，分厂商与 Host 账本�
 # 复现命令
 
 从仓库根目录执行，先安装 [Connector 的锁定开发依赖](../connector/README.md#使用方式)。`bench-levels` 直接测五档 Go 编码。`bench` 和 `bench-codecs` 可用 `KIND` 选择 `stdlib`、`code`、`history` 或 `binary`；前者默认模板源码，后者默认四类全部执行。`stdlib` 依赖本地 Go 安装中的标准库源码，版本变化可能影响压缩率。最后两项需要本地 OpenChamber checkout。独立 CPU、窗口对照、公网和真实账号验证均单独进行，以下命令只运行本机合成测试。
+
+`check-web` 默认使用 checkout 的托管 OpenCode。复验另一版本时，另设 `OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR` 指向相应 `opencode-server/` 目录。
 
 ```sh
 make bench-levels

@@ -167,6 +167,40 @@ test('registration reads inactive templates and only forwards supported reasonin
   assert.deepEqual(refreshed[0].models[0].variants, []);
 });
 
+test('Astra and Fast preserve native Persistent in both template and resolved catalogs', () => {
+  const id = 'gpt-6.3-astra';
+  const entries = catalog([{ ...routes[0], id }]);
+  const settings = { reasoningEffort: 'disabled', reasoningSummary: 'auto', include: ['reasoning.encrypted_content'] };
+  const base = {
+    id, modelID: id, providerID: 'openai', time: { released: 1 }, limit: { context: 400000, output: 128000 },
+    variants: [
+      { id: 'max', settings: { reasoningEffort: 'max' } },
+      { id: 'persistent', settings: { ...settings, apiKey: 'NEVER_COPY', store: true },
+        body: { reasoning: 'NEVER_COPY' }, headers: { authorization: 'NEVER_COPY' } },
+      { id: 'other', settings: { reasoningEffort: 'disabled' } },
+      { id: 'invalid', settings: { reasoningEffort: 'persistent' } },
+    ],
+  };
+  const fast = { ...base, id: id + '-fast', body: { service_tier: 'priority' } };
+  const models = new Map([base, fast].map(m => [m.id, m]));
+  const editor = { get: () => ({ models }) };
+  const resolved = configuredVariants(entries, [base, fast]);
+  for (const configured of [undefined, resolved]) {
+    const result = openCode(entries, baseURL, editor, configured, '2.6.7');
+    assert.deepEqual(result.models.map(m => m.id), [id, fast.id]);
+    for (const m of result.models) assert.deepEqual(m.variants, [
+      { id: 'max', settings: { reasoningEffort: 'max' } }, { id: 'persistent', settings },
+    ]);
+    assert.deepEqual(result.models[1].body, { service_tier: 'priority' });
+    assert.ok(!JSON.stringify(result).includes('NEVER_COPY'));
+    for (const m of openCode(entries, baseURL, editor, configured, '2.6.4').models) {
+      assert.deepEqual(m.variants.map(v => v.id), ['max']);
+    }
+    base.variants = fast.variants = [];
+  }
+  assert.deepEqual(openCode(entries, baseURL, editor).models[0].variants, []);
+});
+
 test('one Codex route exposes its native speed choices with independent preferences and bounded input', () => {
   const id = 'gpt-6.2-astra';
   const route = { ...routes[0], id, inputLimit: 272000 };

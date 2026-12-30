@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.4` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.5` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.4
+https://github.com/ChangeHow/turngate.git#v0.2.5
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -77,7 +77,8 @@ Host 的 `GET /v1/models` 统一返回模型 ID、厂商和原生协议路径。
 
 推理档位来自模板的 [`variants`](https://opencode.ai/docs/models#variants)，顺序跟随目录。档位名称可以与推理强度不同，例如 `deep` 可对应 `reasoningEffort: "high"`。若本机已有活动的同名厂商模型，插件在 OpenCode 合并配置后同步其可识别的推理选项。只有仍在列表中的档位才会作为 `experimental.defaultVariant` 提供给客户端。同步只保留推理强度、摘要、加密推理内容选项和思考开关，连接地址、凭据、请求头和其他请求覆盖项均不从模板复制。
 
-- GPT 使用 Responses 的 `reasoning.effort`，按目录设置自动摘要和加密推理内容。Host 强制 `store: false`。依赖 OpenAI 专属会话钩子的 `persistent` 模式不作为通用推理强度提供。
+- GPT 使用 Responses 的 `reasoning.effort`，按目录设置自动摘要和加密推理内容。Host 强制 `store: false`。
+- **Persistent**：从 Connector `v0.2.5` 起，搭配 [OpenCode 2.6.7](https://github.com/anomalyco/opencode/releases/tag/v2.6.7) 及以上版本可使用跨 Provider 的原生会话模式。GPT-6.3 Astra 普通版和 Fast 分别从对应目录项读取 `id: "persistent"` 与 `reasoningEffort: "disabled"`，由 OpenCode 添加会话提醒和时间预算。Fast 仍发送 `service_tier: "priority"`。旧版 OpenCode 或缺少该预设的模板不显示此档。
 - GLM 和 DeepSeek 使用 Chat Completions 的 `max_tokens` 和 `reasoning_content`。开启思考时按档位发送 `reasoning_effort` 和 `thinking.type: "enabled"`。GLM-5.4 还发送 `clear_thinking: false`，保留多轮思考上下文。DeepSeek Flash 的 `none` 发送 `thinking.type: "disabled"`，省略 `reasoning_effort`。
 
 找不到匹配模板时，模型族留空，默认上下文 32,768、输出 8,192，支持文本和工具。此时仅 `glm-5.4` 和 `deepseek-flash` 保留 `low`、`high`、`max` 三档。匹配的模板没有档位时列表保持为空。目录中的限制和档位不代表真实账号一定可用。
@@ -116,14 +117,14 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.4 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.5 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。
 
 SDK 校验通过 Bun 读取该源码目录的实际 manifest/Usage schema，以及同一 checkout 的 `packages/web/node_modules/@opencode/schema` 的 Provider/Model schema；需已有 OpenChamber 开发依赖。不提供路径时，此项明确跳过。
 
-`check-web` 还需要同一 checkout 已构建的 Web 静态资源和可用的托管 OpenCode 构建依赖。它创建临时 HOME、XDG、文件 vault 和工作区，只监听回环地址。测试进程优先解析同一 checkout 的 SDK 源码，并跳过宿主启动时附带的两个创作 Skill；不改宿主源码或日常配置。测试结束时关闭进程并移除临时目录。
+`check-web` 还需要同一 checkout 已构建的 Web 静态资源。默认用该 checkout 的依赖构建托管 OpenCode；也可将 `OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR` 指向已有的 `opencode-server/`，测试会复制到临时目录再启动。它创建临时 HOME、XDG、文件 vault 和工作区，只监听回环地址。测试进程优先解析同一 checkout 的 SDK 源码，并跳过宿主启动时附带的两个创作 Skill；不改宿主源码或日常配置。测试结束时关闭进程并移除临时目录。
 
 `v0.1.0` 已用 OpenChamber Web 2.11.0、托管 OpenCode 2.6.4 和合成上游验证安装后的 zstd 请求、三家模型生成、四个并发会话、原生 Usage、限额拒绝、重新配对、Relay 重连后原会话的工具回合和撤权。另行使用真实 GLM、DeepSeek 完成长对话及界面检查。详见[验收记录](../bench/README.md)。
 
@@ -147,4 +148,5 @@ npm --prefix connector run build
 - [LobeHub Icons](https://github.com/lobehub/lobe-icons)：GPT、GLM、DeepSeek 分别使用 OpenAI Mono、ZAI Mono 和 DeepSeek Color。保留 [MIT 许可](brands/LICENSE)。
 - [Lucide](https://lucide.dev/)：刷新、编辑和显示或隐藏模型的操作图标。构建产物的 `THIRD_PARTY_NOTICES` 附带页面、图标和 Go 压缩程序相关许可。
 - [OpenCode CLI](https://opencode.ai/docs/cli#background-service)、[Models](https://opencode.ai/docs/models) 和[服务端插件 API](https://opencode.ai/docs/build/plugins/server#models)：连接已有服务、模型目录与推理档位。
+- [OpenCode 2.6.7 发布说明](https://github.com/anomalyco/opencode/releases/tag/v2.6.7) 和 [变更 #74258](https://github.com/anomalyco/opencode/pull/74258)：Persistent 会话钩子支持其他 Provider。
 - [智谱 GLM-5.4](https://docs.bigmodel.cn/cn/guide/models/glm-5.4.md) 与 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode)：原生思考参数。

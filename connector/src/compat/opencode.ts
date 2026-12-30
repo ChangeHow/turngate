@@ -46,7 +46,9 @@ function catalogVariants(vendor: Vendor, source: Model): ModelVariant[] {
     // Variant IDs are local names, e.g. "deep" can select "high".
     const validEffort = typeof effort === 'string' && efforts.has(effort);
     if (vendor === 'gpt') {
-      if (!validEffort) continue;
+      // OpenCode's Persistent session hook recognizes this exact pair.
+      // "disabled" is not a general-purpose reasoning effort.
+      if (id === 'persistent' ? effort !== 'disabled' : !validEffort) continue;
       const summary = settings?.reasoningSummary;
       const include = settings?.include;
       variants.push({ id, settings: {
@@ -93,8 +95,11 @@ export function configuredVariants(providers: readonly CatalogProvider[], availa
 // device needs neither vendor credentials nor a copy of OpenCode's catalog.
 export function openCode(
   providers: readonly CatalogProvider[], targetURL: string, editor?: ProviderEditor,
-  configured?: ReadonlyMap<string, readonly ModelVariant[]>,
+  configured?: ReadonlyMap<string, readonly ModelVariant[]>, serverVersion?: string,
 ): Provider | undefined {
+  // Before 2.6.7 even a resolved OpenAI preset cannot enable the session
+  // hook on a different provider (anomalyco/opencode#74258).
+  const openAIOnly = /^2\.(?:[0-5]\.\d+|6\.[0-6])\b/.test(serverVersion ?? '');
   const published = new Set(providers.flatMap(p => p.models.map(m => m.id)));
   function configure({ vendor, models, path }: CatalogProvider): Model[] {
     const chat = path === '/chat/completions';
@@ -108,7 +113,8 @@ export function openCode(
       };
       function project(key: string, source: Model): Model {
         const { id, name, family, time, limit, capabilities } = source;
-        const variants = configured?.get(`${key}/${id}`) ?? catalogVariants(vendor, source);
+        const native = configured?.get(`${key}/${id}`) ?? catalogVariants(vendor, source);
+        const variants = openAIOnly && vendor === 'gpt' ? native.filter(v => v.id !== 'persistent') : native;
         const defaultVariant = source.experimental?.defaultVariant;
         return {
           ...model, id, name, time, limit: limits(limit, inputLimit), capabilities, variants, ...(family ? { family } : {}),

@@ -128,6 +128,7 @@ export interface ProviderEditor {
 
 // The narrow V2 surface this plugin consumes. Runtime contracts are also checked against the host SDK.
 export interface PluginContext {
+  app: { version: string };
   options?: Record<string, unknown>;
   integration: {
     transform(callback: (editor: {
