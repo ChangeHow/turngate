@@ -374,6 +374,10 @@ func (x *transfer) forward(w http.ResponseWriter, body io.Reader, sse bool, c *c
 			// The terminal SSE event was already flushed. Losing the end
 			// of the upstream HTTP framing must not abort the reader.
 			x.stage = "terminal_unexpected_eof"
+		case errors.Is(err, context.Canceled) && stream.state != responseOpen:
+			// Native readers can stop at the terminal event before HTTP EOF.
+			// Preserve the vendor outcome only after a successful flush.
+			x.stage = "terminal_canceled"
 		default:
 			if errors.Is(err, context.DeadlineExceeded) {
 				x.stage = "read_timeout"

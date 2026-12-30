@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -118,17 +119,20 @@ func TestForwardUsageStreams(t *testing.T) {
 	}
 }
 
-func TestUnexpectedEOFAroundTerminalEvent(t *testing.T) {
+func TestReadErrorAroundTerminalEvent(t *testing.T) {
 	for _, tt := range []struct {
 		name, stream string
+		err          error
 		delivered    bool
 		stage        string
 	}{
-		{"unterminated event", "event: response.completed\ndata: {\"type\":\"response.completed\"}\n", false, "read"},
-		{"delivered failure", "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n", true, "terminal_unexpected_eof"},
+		{"unterminated event", "event: response.completed\ndata: {\"type\":\"response.completed\"}\n", io.ErrUnexpectedEOF, false, "read"},
+		{"delivered failure", "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n", io.ErrUnexpectedEOF, true, "terminal_unexpected_eof"},
+		{"cancel after usage only", "data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n", context.Canceled, false, "read"},
+		{"cancel after vendor failure", "data: {\"type\":\"response.failed\"}\n\n", context.Canceled, true, "terminal_canceled"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			src := io.MultiReader(strings.NewReader(tt.stream), iotest.ErrReader(io.ErrUnexpectedEOF))
+			src := io.MultiReader(strings.NewReader(tt.stream), iotest.ErrReader(tt.err))
 			dst := httptest.NewRecorder()
 			var x transfer
 			var c counts

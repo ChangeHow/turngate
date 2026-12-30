@@ -698,6 +698,29 @@ test('a complete Responses stream survives a vendor disconnect after the termina
   });
 });
 
+test('a native reader stopping at response.completed preserves the terminal result', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const data = body({ model: 'fixture-gpt', input: 'test', _fixture: 'hold-after-terminal' });
+  const res = await post(c, data, '/responses');
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  while (!text.includes('event: response.completed') || !text.endsWith('\n\n')) {
+    const { done, value } = await reader.read();
+    assert.equal(done, false);
+    text += value;
+  }
+  await reader.cancel();
+  await eventually(async () => (await stats(c)).cancellations === 1, 'upstream cancellation after terminal event');
+  const counts = await eventually(async () => {
+    const result = total((await usage(c)).days, 'gpt');
+    return result.Calls && result;
+  }, 'final settlement');
+  assert.deepEqual(counts, {
+    Calls: 1, Measured: 1, Failures: 0, Interrupted: 0, Input: 100, Output: 2, Cached: 10, Bytes: data.length,
+  });
+});
+
 test('an HTTP 200 vendor interruption keeps trailing usage and survives a Host restart', async t => {
   const c = await cluster();
   t.after(c.close);

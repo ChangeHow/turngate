@@ -463,6 +463,15 @@ func TestFixtureHost(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if r.URL.Path == "/backend-api/codex/responses" {
 			io.WriteString(w, response)
+			if bytes.Contains(head, []byte(`"_fixture":"hold-after-terminal"`)) {
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					cancellations.Add(1)
+				case <-ctx.Done():
+				}
+				return
+			}
 			if bytes.Contains(head, []byte(`"_fixture":"cut-after-terminal"`)) {
 				w.(http.Flusher).Flush()
 				panic(http.ErrAbortHandler)
