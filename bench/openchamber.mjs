@@ -362,6 +362,11 @@ async function verify() {
     assert.equal(guest.entry, 'page/index.html');
     assert.equal(guest.pageEntry, guest.entry);
     console.log('Side Panel and Pages registered:', guest.pageEntry);
+    if (tag !== 'v0.2.6') {
+      assert.equal(guest.entryMobile, true);
+      assert.equal(guest.pageMobile, true);
+      console.log('Phone access enabled for Side Panel and Pages');
+    }
   }
   if (tag) {
     assert.equal(guest.source, 'git');

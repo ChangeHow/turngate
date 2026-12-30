@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.6` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.7` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.6
+https://github.com/ChangeHow/turngate.git#v0.2.7
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -42,7 +42,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 # 侧栏
 
-从 Connector `v0.2.6` 起，也可以在会话列表上方选择 **Pages → Turngate** 全屏打开同一页面。两个入口共用模型偏好和用量数据。
+桌面端可在会话列表上方选择 **Pages → Turngate** 全屏打开侧栏页面。从 Connector `v0.2.7` 起，手机端也支持侧栏和 Pages。在会话列表的「更多」菜单中选择 **Turngate** 即可全屏打开。两个入口共用模型偏好和用量数据。
 
 打开侧栏或重新显示面板时立即刷新统计和厂商额度。面板可见时，每 30 秒刷新一次用量，每 5 分钟刷新一次额度。隐藏时暂停这两项定时刷新。四个区域都保留手动刷新按钮；点击「每日调用」或「今日统计」旁的按钮会同时更新这两块，额度和模型列表可独立刷新。
 
@@ -119,7 +119,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.6 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.7 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。
