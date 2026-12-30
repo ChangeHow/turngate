@@ -16,6 +16,7 @@ import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
 import { Diagnostics } from './dist/diagnostics.js';
 import { refreshGroup } from './page/refresh.ts';
+import { skillActivity } from './dist/plugin/skills.js';
 
 const key = 'synthetic-device-key-01234567890123456789';
 const routes = [
@@ -417,6 +418,67 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   assert.equal(denied.error, 'Gateway key rejected');
   assert.equal(denied.usage, null);
   assert.ok(!JSON.stringify(denied).includes('upstream details'));
+});
+
+test('weekly history loads lazily, coalesces, replaces today and refetches on Host midnight', async () => {
+  const observed = [];
+  const days = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`2026-12-${23 + i}`, {}]));
+  days['2026-12-28'] = usage.days[usage.today];
+  const source = { '/week': { days, today: usage.today }, '/week/today': usage };
+  const reader = usageReader(key, signal(), fixtureFetch(source, observed));
+  await reader.activity();
+  assert.equal(observed.length, 1);
+  const [first, copy] = await Promise.all([reader.week(), reader.week()]);
+  assert.deepEqual(copy, first);
+  assert.equal(first.days[5].vendors.gpt.tokens, 120);
+  assert.equal(first.days[6].vendors.gpt, undefined);
+  source['/week/today'] = new Error('offline');
+  assert.equal((await reader.week()).days, null);
+  source['/week/today'] = usage;
+  const updated = await reader.week();
+  assert.equal(updated.days[5].vendors.gpt.tokens, 120);
+  assert.deepEqual(updated.days[6].vendors.gpt.metrics, [30, null, null, null]);
+  source['/week/today'] = { today: '2026-12-30', days: { '2026-12-30': {} } };
+  source['/week'] = { today: '2026-12-30', days: { ...days, '2026-12-30': {} } };
+  assert.equal((await reader.week()).days[0].date, '2026-12-24');
+  assert.deepEqual(observed.map(r => r.url.slice(baseURL.length)),
+    ['/usage', '/week', '/week/today', '/week/today', '/week/today', '/week']);
+});
+
+test('skill activity counts successful loads and unique active sessions without exposing inputs', () => {
+  let now = new Date(2026, 11, 17);
+  const activity = skillActivity(() => now);
+  const event = { tool: 'skill', input: { id: 'test', extra: key }, sessionID: key, status: 'completed' };
+  activity.observe(event);
+  now = new Date(2026, 11, 30);
+  activity.observe(event);
+  activity.observe(event);
+  activity.observe({ ...event, status: 'error', sessionID: 'other' });
+  activity.observe({ ...event, tool: 'read' });
+  const report = activity.report();
+  assert.equal(report.sessions, 2);
+  assert.deepEqual(report.skills, [{ name: 'test', daily: [0, 0, 0, 0, 0, 0, 2], previous: 1, sessions: 1 }]);
+  assert.ok(!JSON.stringify(report).includes(key));
+  assert.deepEqual(skillActivity().report().skills, []);
+});
+
+test('fresh tabs reuse visible results, manual refresh bypasses freshness and inactive timers stop', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1 });
+  let calls = 0;
+  const tab = refreshGroup([], 30000, async () => { calls++; }, true);
+  tab(true);
+  await tab.refresh();
+  tab(false);
+  tab(true);
+  assert.equal(calls, 1);
+  await tab.refresh();
+  assert.equal(calls, 2);
+  tab(false);
+  t.mock.timers.tick(60000);
+  assert.equal(calls, 2);
+  tab(true);
+  assert.equal(calls, 3);
+  tab(false);
 });
 
 test('panel refreshes on open, manual clicks and timers without polling hidden panels or overlapping requests', async t => {

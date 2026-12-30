@@ -9,6 +9,7 @@ import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '..
 import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { usageReader } from '../usage.js';
+import { skillActivity } from './skills.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
 import { catalogCache } from './cache.js';
@@ -211,6 +212,8 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       return task;
     }
     const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
+    const activity = skillActivity();
+    if (dir && ctx.tool.hook) track(await ctx.tool.hook('execute.after', activity.observe));
     track(await ctx.tool.transform(editor => {
       function add(name: string, description: string, read: () => Promise<unknown>) {
         editor.add({
@@ -249,14 +252,17 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     }
     if (key) void followModels().catch(() => {}); // The host closes the stream on unload.
     if (dir) {
+      const scope = randomBytes(12).toString('hex');
       closeIPC = await listen(dir, async (input, path) => {
         const body = object(input);
         if (path === '/status' && cached) {
           await ctx.model.list();
           if (cached) return { connected, warning, models: rows, retrying: true };
         }
-        if (path === '/activity') return usage.activity();
-        if (path === '/quotas') return usage.quotas();
+        if (path === '/activity') return { ...await usage.activity(), scope };
+        if (path === '/week') return { ...await usage.week(), scope };
+        if (path === '/skills') return ctx.tool.hook ? { ...activity.report(), scope } : { skills: null, sessions: 0, dates: [], scope };
+        if (path === '/quotas') return { ...await usage.quotas(), scope };
         if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {

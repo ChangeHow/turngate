@@ -1,6 +1,7 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { setupSummary, setTheme } from './summary.js';
+import { reports } from './reports.js';
 import { prependBrand } from './brand.js';
 import type { DisplayModel, PagePath, PageResponses, UnknownObject, Vendor } from '../src/contracts.js';
 
@@ -19,10 +20,19 @@ function node<T extends keyof HTMLElementTagNameMap>(tag: T, text: string | null
   return el;
 }
 
+let scope: string | undefined;
 async function request<P extends PagePath>(path: P, body: UnknownObject = {}): Promise<PageResponses[P]> {
   const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(body) });
   if (result.status !== 200) throw Error('Service unavailable');
-  return JSON.parse(result.body);
+  const data = JSON.parse(result.body) as PageResponses[P] & { scope?: string };
+  // The IPC bridge can switch workspaces without remounting this iframe.
+  if (data.scope && scope && data.scope !== scope) {
+    document.body.hidden = true;
+    location.reload();
+    throw Error('Connection changed');
+  }
+  if (data.scope) scope = data.scope;
+  return data;
 }
 
 const exportButton = document.querySelector<HTMLButtonElement>('#export')!;
@@ -53,7 +63,6 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
   window.clearTimeout(statusTimer);
   modelSection.inert = true;
   modelSection.setAttribute('aria-busy', 'true');
-  refreshModels.disabled = path !== '/edit';
   if (path !== '/status') $('message').textContent = '';
   try {
     const { error, warning, connected, models, retrying } = await request(path, body);
@@ -73,7 +82,6 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
       followRecovery();
     }
   } finally {
-    refreshModels.disabled = false;
     modelSection.inert = false;
     modelSection.setAttribute('aria-busy', 'false');
   }
@@ -163,14 +171,60 @@ function row({ id, name, limit, hidden, alias, context }: DisplayModel) {
   return item;
 }
 
-const refreshModels = icon('RefreshCw', '刷新模型', () => update('/refresh'));
+function setupTabs() {
+  const refresh = document.querySelector<HTMLButtonElement>('#refresh')!;
+  refresh.innerHTML = __ICONS__.RefreshCw;
+  const tabs = [...document.querySelectorAll<HTMLButtonElement>('.tabs [role=tab]')];
+  const groups = [setupSummary(request), ...reports(request).map(group => [group])];
+  let active = 0;
+  let onscreen = false;
+  const busy = new Set<number>();
+  function sync() {
+    groups.forEach((group, i) => {
+      const selected = i === active;
+      const tab = tabs[i]!;
+      tab.tabIndex = selected ? 0 : -1;
+      tab.setAttribute('aria-selected', String(selected));
+      $(tab.getAttribute('aria-controls')!).hidden = !selected;
+      for (const toggle of group) toggle(selected && onscreen && !document.hidden);
+    });
+    refresh.disabled = busy.has(active);
+    refresh.title = `刷新${tabs[active]!.textContent}`;
+    refresh.setAttribute('aria-label', refresh.title);
+  }
+  tabs.forEach((tab, i) => {
+    tab.onclick = () => { active = i; sync(); };
+    tab.onkeydown = event => {
+      if (!['ArrowRight', 'ArrowLeft'].includes(event.key)) return;
+      event.preventDefault();
+      const next = tabs[(i + tabs.length + (event.key === 'ArrowRight' ? 1 : -1)) % tabs.length]!;
+      next.focus();
+      next.click();
+    };
+  });
+  refresh.onclick = async () => {
+    const index = active;
+    busy.add(index);
+    sync();
+    try {
+      await Promise.all([...groups[index]!.map(group => group.refresh()), index === 0 && update('/refresh')]);
+    } finally {
+      busy.delete(index);
+      sync();
+    }
+  };
+  new IntersectionObserver(entries => {
+    onscreen = entries.at(-1)!.isIntersecting;
+    sync();
+  }).observe(document.documentElement);
+  document.addEventListener('visibilitychange', sync);
+}
 host.onReady(ctx => {
   applyHostReady(ctx, document.documentElement);
   setTheme(ctx.theme.mode);
   if (mounted) return;
   mounted = true;
-  setupSummary(request, icon);
-  $('actions').append(refreshModels);
+  setupTabs();
   const hide = node('button', '全部隐藏', 'bulk-action');
   const separator = node('span', '/');
   const show = node('button', '全部显示', 'bulk-action');

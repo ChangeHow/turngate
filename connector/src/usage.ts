@@ -1,6 +1,6 @@
 import { baseURL, getJSON, object, vendors } from './gateway.js';
 import type { Diagnostics } from './diagnostics.js';
-import type { Activity, DayTotals, Fetch, Quota, Today, UnknownObject, UsageResult, UsageWindow, Vendor } from './contracts.js';
+import type { Activity, DayTotals, Fetch, Quota, Today, UnknownObject, UsageResult, UsageWindow, Vendor, Week } from './contracts.js';
 
 const labels = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
 const maxWindows = 32;
@@ -184,8 +184,32 @@ function native(quota: ResponseData, paired: boolean): UsageResult {
   };
 }
 
-// Share in-flight reads across the two surfaces; never cache an account's
-// response after completion or request quota just to refresh the heatmap.
+function week(data?: UnknownObject): Week {
+  const day = ledger(data);
+  const missing = { days: null, unsaved: false };
+  if (!day) return missing;
+  const days: NonNullable<Week['days']> = [];
+  for (let i = 6; i >= 0; i--) {
+    const date = new Date(day.end - i * 86400000).toISOString().slice(0, 10);
+    const values = object(day.days[date]);
+    if (!values) return missing;
+    const samples: NonNullable<Week['days']>[number]['vendors'] = {};
+    for (const vendor of vendors) {
+      if (!Object.hasOwn(values, vendor)) continue;
+      const r = object(values[vendor]);
+      if (!r || !counts(r)) return missing;
+      const metric = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+      samples[vendor] = {
+        tokens: r.Measured ? r.Input + r.Output : null,
+        metrics: [r.Input ? 100 * r.Cached / r.Input : null, metric(r.TPS), metric(r.QPM), metric(r.TTFT)],
+      };
+    }
+    days.push({ date, vendors: samples });
+  }
+  return { days, unsaved: data?.unsaved === true };
+}
+
+// The reader belongs to one authenticated transport. Never share history across keys.
 export function usageReader(
   key: string | null, signal = new AbortController().signal, fetchImpl: Fetch = fetch, targetURL = baseURL,
   known: () => readonly Vendor[] = () => [], diagnostics?: Diagnostics,
@@ -212,9 +236,32 @@ export function usageReader(
     pending.set(path, request);
     return request;
   }
+  const history = new Map<string, NonNullable<ReturnType<typeof ledger>>>();
+  async function snapshot(path: '/usage' | '/week') {
+    const cached = history.get(path);
+    let response = await read(cached ? path + '/today' : path);
+    let data = response.data;
+    if (cached) {
+      const delta = ledger(data);
+      if (delta?.today === cached.today && object(delta.days[cached.today])) {
+        data = { ...data, days: { ...cached.days, [cached.today]: delta.days[cached.today] } };
+      } else if (response.status === 404 || (delta && delta.today !== cached.today)) {
+        history.delete(path);
+        response = await read(path);
+        data = response.data;
+      } else {
+        if (response.status === 401 || response.status === 403) history.clear();
+        return;
+      }
+    }
+    const full = ledger(data);
+    if (full && (path === '/week' || response.incremental || history.has(path))) history.set(path, full);
+    return data;
+  }
   return {
+    async week() { return week(await snapshot('/week')); },
     async activity() {
-      const { data } = await read('/usage');
+      const data = await snapshot('/usage');
       return { ...activity(data), summary: today(data) };
     },
     async today() { return today((await read('/usage')).data); },

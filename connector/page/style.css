@@ -125,7 +125,40 @@ footer { margin-top: 12px; font-size: 13px }
   display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; font-size: 11px; line-height: 16px; font-weight: 500;
   position: relative; top: -1px; background: #191a1e; color: #fff; border: 1px solid #ffffff24; border-radius: 6px;
 }
-#export svg { width: 12px; height: 12px }
+.header-actions { display: flex; gap: 8px }
+.header-actions :is(#refresh,#export) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  height: 34px; padding: 0 10px; font-size: 12px; top: 0;
+}
+.header-actions #refresh { width: 34px; padding: 0 }
+.header-actions svg { width: 15px; height: 15px; stroke-width: 1.8 }
+#refresh:disabled { opacity: .55; cursor: wait }
+#calendar .recent { --weekday-width: 48px; align-items: center }
+#calendar .recent .heatmap__cell-slot::after { content: ""; position: absolute; inset: -3px }
+#calendar .recent .heatmap__cell-slot:focus { outline: 2px solid var(--oc-fg); outline-offset: -2px }
+#day { white-space: pre-line; font-variant-numeric: tabular-nums }
+.tabs { display: flex; gap: 18px; margin-top: 12px; border-bottom: 1px solid var(--oc-border); overflow-x: auto }
+.tabs button {
+  flex: none; background: transparent; border: 0; border-radius: 0; padding: 0; min-height: 42px;
+  font-size: 13px; color: var(--oc-muted); white-space: nowrap;
+}
+.tabs button[aria-selected=true] { font-weight: 600; color: var(--oc-primary); box-shadow: inset 0 -2px var(--oc-primary) }
+.tabs.vendors { justify-content: space-between; gap: 6px }
+.vendors button { font-size: 12px }
+:is(#week,#skills) { font-size: 13px; font-variant-numeric: tabular-nums }
+:is(#week,#skills) i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px }
+.bars { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 2px; margin: 10px 0 }
+.bars > * { display: grid; text-align: center; gap: 5px; padding: 6px 0; border: 1px solid transparent }
+.bars button[aria-pressed=true] { border-color: var(--oc-primary); background: var(--oc-subtle) }
+.plot { display: flex; flex-direction: column-reverse; align-items: center; height: 134px; border-bottom: 1px solid var(--oc-border) }
+.plot span { width: 58% }
+.bento { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin: 14px 0 }
+.bento .quota { padding: 11px 12px }
+.bento .windows { display: block; margin: 3px 0 8px }
+.bento svg { display: block; width: 100%; max-height: 84px }
+#skills .item button { width: 100%; padding: 10px 0; text-align: left }
+.notice { display: flex; align-items: center; justify-content: space-between; background: var(--oc-subtle); padding: 0 10px; border-radius: 6px; margin-top: 8px }
+.notice button { font-size: 12px; color: var(--oc-primary); min-height: 34px }
 #export:hover { background: #303136 }
 #export:disabled { opacity: .7; cursor: wait }
 #export-status { display: block; margin-top: 8px; text-align: right; overflow-wrap: anywhere; user-select: text }

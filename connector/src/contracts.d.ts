@@ -64,7 +64,22 @@ export interface Activity {
   days: { date: string; value: number; known: boolean; tokens: number | null; measured?: number }[] | null;
 }
 
+export interface Sample {
+  tokens: number | null;
+  metrics: (number | null)[];
+}
+export interface Week {
+  days: { date: string; vendors: Partial<Record<Vendor, Sample>> }[] | null;
+  unsaved: boolean;
+}
+export interface Skills {
+  dates: string[];
+  sessions: number;
+  skills: { name: string; daily: number[]; previous: number | null; sessions: number }[] | null;
+}
 export interface PageResponses {
+  '/week': Week;
+  '/skills': Skills;
   '/export': { file: string };
   '/status': ModelStatus;
   '/refresh': ModelStatus;
@@ -130,6 +145,9 @@ export interface ProviderEditor {
 export interface PluginContext {
   app: { version: string };
   tool: {
+    hook?(name: 'execute.after', callback: (event: {
+      tool: string; sessionID: string; status: string; input: unknown;
+    }) => void): Promise<Registration | void>;
     transform(callback: (editor: { add(definition: {
       name: string;
       description: string;

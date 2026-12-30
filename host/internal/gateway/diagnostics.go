@@ -45,6 +45,7 @@ type transfer struct {
 	start                                 time.Time
 	via, format, stage                    string
 	upload, headers, first, firstEvent    time.Duration
+	firstText                             time.Duration
 	write, maxWrite, maxRead, persist     time.Duration
 	received, sent                        int64
 }

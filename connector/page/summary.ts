@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { CalendarHeatmap, type CalendarCell, type CalendarDay, type CalendarHeatmapProps } from '@thilakbhat/heatmap-ui';
+import { CalendarHeatmap, Heatmap, type CalendarCell, type CalendarDay, type CalendarHeatmapProps } from '@thilakbhat/heatmap-ui';
 import '@thilakbhat/heatmap-ui/styles.css';
 import { prependBrand } from './brand.js';
 import { refreshGroup } from './refresh.js';
@@ -26,6 +26,8 @@ function describe(day: CalendarCell) {
   return `${day.date} · ${calls} 次调用\n${tokens}`;
 }
 let values: CalendarDay[] = [];
+let selected = '';
+let summary = '';
 let theme: string;
 
 export function setTheme(mode: string) {
@@ -36,6 +38,35 @@ export function setTheme(mode: string) {
 
 function renderChart() {
   if (width <= weekdayWidth || !theme) return;
+  const mobile = width < 560;
+  $('day').hidden = !mobile || !values.length;
+  if (mobile) {
+    if (!values.length) {
+      chart.render(null);
+      $('activity-total').textContent = '近 3 周 · —';
+      return;
+    }
+    const days = values.slice(-21);
+    const label = (d: CalendarDay) => `${d.date.slice(5).replace('-', '/')} · ` +
+      (d.known ? `${d.value} 次调用 · ${d.meta}` : '暂无数据');
+    function select(day: CalendarDay) {
+      selected = day.date;
+      $('day').textContent = label(day);
+    }
+    select(days.find(d => d.date === selected) ?? days.at(-1)!);
+    $('activity-total').textContent = '近 3 周';
+    chart.render(createElement(Heatmap, {
+      ...{ 'data-heatmap-theme': theme },
+      className: 'recent', rows: 3, columns: 7, colors, emptyColor: 'var(--activity-empty)',
+      gap: 6, cellSize: Math.max(1, Math.min(27, (width - 84) / 7)), showLegend: false,
+      rowLabels: [0, 7, 14].map(i => days[i]!.date.slice(5).replace('-', '/')),
+      values: days.map((day, i) => ({ ...day, row: Math.floor(i / 7), column: i % 7, meta: i })),
+      tooltip: () => null, cellLabel: c => label(days[Number(c.meta)]!),
+      onCellClick: c => select(days[Number(c.meta)]!),
+    }));
+    return;
+  }
+  $('activity-total').textContent = summary;
   // An empty calendar still has 53 weeks. Until the Host supplies its date,
   // let the library mark every slot as unknown instead of inventing zeroes.
   const to = values.at(-1)?.date ?? new Date().toISOString().slice(0, 10);
@@ -54,7 +85,7 @@ function renderChart() {
 
 function calendar({ days }: Activity) {
   if (!days) {
-    $('activity-total').textContent = values.length ? '刷新失败，保留上次数据' : `近 ${weeks} 周 · —`;
+    $('activity-total').textContent = values.length ? '刷新失败，保留上次数据' : '暂无数据';
     return;
   }
   values = days.map(({ date, value, known, tokens, measured }) => ({
@@ -64,7 +95,7 @@ function calendar({ days }: Activity) {
   }));
   const total = days.reduce((sum, day) => sum + (day.known ? day.value : 0), 0);
   const partial = days.some(day => !day.known);
-  $('activity-total').textContent = days.some(day => day.known)
+  summary = days.some(day => day.known)
     ? `近 ${weeks} 周 · ${partial ? '已记录 ' : ''}${total.toLocaleString('zh-CN')} 次` : `近 ${weeks} 周 · —`;
   renderChart();
 }
@@ -157,30 +188,18 @@ function statistics({ today, unsaved }: Today) {
   $('today').replaceChildren(stats);
 }
 
-export function setupSummary(request: PageRequest, icon: (name: 'RefreshCw', title: string) => HTMLButtonElement) {
-  function control(title: string) {
-    const button = icon('RefreshCw', `刷新${$(title).textContent}`);
-    $(title).after(button);
-    return button;
-  }
-  const usage = refreshGroup([control('activity-title'), control('today-title')], 30_000, async () => {
+export function setupSummary(request: PageRequest) {
+  const usage = refreshGroup([], 30_000, async () => {
     const result = await request('/activity').catch(() => null);
     calendar(result ?? { days: null });
-    statistics(result?.summary ?? { today: null, unsaved: false });
-  });
-  const quota = refreshGroup([control('quota-title')], 300_000, async () => {
-    limits(await request('/quotas').catch(() => ({ quotas: [] })));
-  });
-  // A collapsed iframe may still have a visible document.
-  let onscreen = false;
-  function sync() {
-    const active = onscreen && !document.hidden;
-    usage(active);
-    quota(active);
-  }
-  new IntersectionObserver(entries => {
-    onscreen = entries.at(-1)!.isIntersecting;
-    sync();
-  }).observe(document.documentElement);
-  document.addEventListener('visibilitychange', sync);
+    if (result?.summary.today || !values.length) statistics(result?.summary ?? { today: null, unsaved: false });
+    else $('plan').textContent = '暂未更新';
+  }, true);
+  const quota = refreshGroup([], 300_000, async () => {
+    const result = await request('/quotas').catch(() => null);
+    const failed = !result || result.quotas.length > 0 && result.quotas.every(q => q.status === 'unavailable');
+    if (!failed || !$('quotas').childElementCount) limits(result ?? { quotas: [] });
+    $('quota-title').textContent = failed ? '厂商额度 · 暂未更新' : '厂商额度';
+  }, true);
+  return [usage, quota];
 }

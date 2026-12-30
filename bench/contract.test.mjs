@@ -503,6 +503,19 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.equal(codex.usage.windows.quota_5h.usedPercent, 12);
   assert.match(zhipu.planLabel, /Quota unavailable/);
   assert.equal(zhipu.usage.windows.today.value.count, 1);
+  const reads = [];
+  const reader = usageReader(c.key, signal, (url, options) => {
+    reads.push(url.slice(c.baseURL.length));
+    return fetch(url, options);
+  }, c.baseURL);
+  const week = await reader.week();
+  assert.equal(week.days.length, 7);
+  assert.equal(week.days.at(-1).vendors.deepseek.tokens, 24690 + 558);
+  assert.ok(week.days.at(-1).vendors.deepseek.metrics[2] >= 1);
+  assert.deepEqual(await reader.week(), week);
+  assert.deepEqual(await reader.activity(), await reader.activity());
+  assert.deepEqual(reads, ['/week', '/week/today', '/usage', '/usage/today']);
+  assert.equal((await get(c.baseURL, '/week', 'invalid')).status, 401);
   const { days, unsaved } = await usage(c);
   assert.equal(unsaved, false);
   assert.deepEqual(total(days, 'gpt'), {

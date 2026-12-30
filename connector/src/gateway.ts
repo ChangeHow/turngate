@@ -14,7 +14,7 @@ export function gatewayKey(value: unknown): string | null {
 
 export async function getJSON(
   path: string, key: string, signal: AbortSignal, fetchImpl: Fetch = fetch, targetURL = baseURL,
-): Promise<{ data?: UnknownObject; status?: number }> {
+): Promise<{ data?: UnknownObject; status?: number; incremental?: boolean }> {
   try {
     const response = await fetchImpl(`${targetURL}${path}`, {
       headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
@@ -24,7 +24,9 @@ export async function getJSON(
     if (!response.ok) return { status: response.status };
     const data: unknown = await response.json();
     const record = object(data);
-    return record ? { data: record } : { status: 0 };
+    if (!record) return { status: 0 };
+    return path === '/usage' && response.headers.get('Turngate-Usage-Delta') === 'today'
+      ? { data: record, incremental: true } : { data: record };
   } catch {
     return { status: 0 };
   }

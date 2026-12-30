@@ -10,6 +10,8 @@ import { baseURL, gatewayKey } from './gateway.js';
 
 const maxCallMs = 15 * 60 * 1000 + 30_000;
 const reads = new Map<string, 'loopback' | 'models' | 'usage' | 'quota'>([
+  ['/v1/week', 'usage'], ['/v1/week/today', 'usage'],
+  ['/v1/usage/today', 'usage'],
   ['/health', 'loopback'], ['/v1/models', 'models'], ['/v1/usage', 'usage'], ['/v1/quota', 'quota'],
 ]);
 const writes = new Map<string, 'responses' | 'chat'>([['/v1/responses', 'responses'], ['/v1/chat/completions', 'chat']]);
@@ -219,6 +221,9 @@ export async function openTransport(
         if (path === '/v1/models') {
           const accepted = incoming.headers['accept-encoding'] ?? '';
           zstd = accepted.split(',').some(name => name.trim().toLowerCase() === 'zstd');
+        }
+        if (path === '/v1/usage' && incoming.headers['turngate-usage-delta'] === 'today') {
+          res.setHeader('Turngate-Usage-Delta', 'today');
         }
         res.writeHead(status, {
           'content-type': incoming.headers['content-type'] ?? 'application/json',

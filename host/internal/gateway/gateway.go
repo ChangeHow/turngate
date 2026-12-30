@@ -188,7 +188,12 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		case "/v1/quota":
 			g.writeQuotas(w, g.quotas(req.Context()), start)
 		case "/v1/usage":
+			w.Header().Set("Turngate-Usage-Delta", "today")
 			jsonOut(w, g.stats.snapshot())
+		case "/v1/usage/today":
+			jsonOut(w, g.stats.currentDay())
+		case "/v1/week", "/v1/week/today":
+			jsonOut(w, g.stats.week(time.Now(), path == "/v1/week/today"))
 		case "/health":
 			jsonOut(w, map[string]bool{"ok": true})
 		default:
@@ -275,7 +280,7 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		outcome, status := "upstream_transport", 502
 		defer func() {
 			end := time.Now()
-			failure := g.stats.record(end, group.usageKey, usage)
+			failure := g.stats.record(end, group.usageKey, usage, &x)
 			x.persist = time.Since(end)
 			if failure != "" {
 				g.events.add(failure, r.Vendor, 0, x.persist)

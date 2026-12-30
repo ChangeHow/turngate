@@ -94,7 +94,18 @@ func (l *ledger) snapshot() any {
 	b, _ := json.Marshal(map[string]any{"today": today(), "days": l.days, "unsaved": l.unsaved})
 	return json.RawMessage(b)
 }
-func (l *ledger) record(at time.Time, key usageKey, c counts) string {
+func (l *ledger) currentDay() any {
+	l.Lock()
+	defer l.Unlock()
+	day := today()
+	rows := l.days[day]
+	if rows == nil {
+		rows = map[string]counts{}
+	}
+	b, _ := json.Marshal(map[string]any{"today": day, "days": map[string]any{day: rows}, "unsaved": l.unsaved})
+	return json.RawMessage(b)
+}
+func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfer) string {
 	l.Lock()
 	defer l.Unlock()
 	day := at.Format(time.DateOnly)
@@ -113,6 +124,11 @@ func (l *ledger) record(at time.Time, key usageKey, c counts) string {
 		return "usage_details_failed"
 	}
 	l.unsaved = false
+	if len(stream) > 0 && stream[0].firstText > 0 && c.Failures == 0 {
+		if err := l.recordTiming(day, key.Vendor, c, stream[0], at); err != nil {
+			return "usage_timing_failed"
+		}
+	}
 	return ""
 }
 
@@ -204,9 +220,11 @@ func (x *transfer) observeModelUsage(data []byte, name string, c *counts) respon
 	}
 	var e struct {
 		Type, Status string
+		Delta        json.RawMessage
 		Error        *struct{}
 		Usage        json.RawMessage
 		Choices      []struct {
+			Delta  struct{ Content json.RawMessage }
 			Finish string `json:"finish_reason"`
 		}
 		Response struct {
@@ -215,6 +233,18 @@ func (x *transfer) observeModelUsage(data []byte, name string, c *counts) respon
 	}
 	if json.Unmarshal(data, &e) != nil {
 		return responseInvalid
+	}
+	if x.firstText == 0 && !x.start.IsZero() {
+		text := func(b []byte) bool { return len(b) > 2 && b[0] == '"' }
+		if (e.Type == "response.output_text.delta" || name == "response.output_text.delta") && text(e.Delta) {
+			x.firstText = time.Since(x.start)
+		}
+		for _, choice := range e.Choices {
+			if text(choice.Delta.Content) {
+				x.firstText = time.Since(x.start)
+				break
+			}
+		}
 	}
 	state := terminalEvent(e.Type)
 	if name == "error" || state == responseOpen {

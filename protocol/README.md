@@ -43,7 +43,8 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | `POST /v1/responses` | Responses 原协议 |
 | `POST /v1/chat/completions` | Chat Completions 原协议 |
 | `GET /v1/quota` | 按厂商分别返回 `status`（`ok`、`unavailable`、`unsupported`）和可选 `windows`。每项含 `name`、可选 `usedPercent` 和 `resetAt`（Unix 毫秒），或用 `name` 和十进制字符串 `balance` 表示货币余额 |
-| `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内 |
+| `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内。可选响应头 `Turngate-Usage-Delta: today` 表示支持 `GET /v1/usage/today`，只返回当天的完整分组，跨日重新读取全量。 |
+| `GET /v1/week`、`GET /v1/week/today` | 同一账本的最近七个本地自然日或仅今天，按日期和厂商返回上述字段及 `QPM`（完成分钟的调用峰值）、`TTFT`（成功流从 Host 接收到首段非空正文的毫秒中位数）、`TPS`（已计量成功流输出 Token 合计除以首段正文至完成的总秒数）。缺少指标返回 `null`，没有调用的日期为空对象。跨日重新获取七天。 |
 
 ### 模型发现
 

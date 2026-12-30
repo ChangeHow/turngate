@@ -11,13 +11,23 @@
   <main>
     <header>
       <span class="logo" aria-hidden="true"></span><h1>Turngate</h1>
-      <button id="export" type="button" title="导出最近 72 小时的运行日志">导出日志</button>
+      <div class="header-actions">
+        <button id="refresh" type="button" aria-label="刷新概览"></button>
+        <button id="export" type="button" title="导出最近 72 小时的运行日志">导出日志</button>
+      </div>
     </header>
     <small id="export-status" role="status"></small>
+    <div class="tabs" role="tablist" aria-label="Turngate 面板">
+      <button role="tab" id="overview-tab" aria-controls="overview" aria-selected="true">概览</button>
+      <button role="tab" id="week-tab" aria-controls="week" aria-selected="false">七日用量</button>
+      <button role="tab" id="skills-tab" aria-controls="skills" aria-selected="false">Agent 活动</button>
+    </div>
+    <div id="overview" role="tabpanel" aria-labelledby="overview-tab">
     <div id="summary">
       <section aria-labelledby="activity-title">
         <div class="line"><div class="section-title"><h2 id="activity-title">每日调用</h2></div><small id="activity-total"></small></div>
         <div id="calendar"></div>
+        <footer id="day" aria-live="polite" hidden></footer>
       </section>
       <section aria-labelledby="quota-title">
         <div class="line"><div class="section-title"><h2 id="quota-title">厂商额度</h2></div></div>
@@ -33,6 +43,9 @@
       <p id="message" role="status">正在读取模型…</p>
       <div id="list" hidden></div>
     </section>
+    </div>
+    <div id="week" role="tabpanel" aria-labelledby="week-tab" hidden></div>
+    <div id="skills" role="tabpanel" aria-labelledby="skills-tab" hidden></div>
   </main>
   <script type="module" src="./app.js"></script>
 </body>
