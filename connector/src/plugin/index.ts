@@ -207,6 +207,36 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       return task;
     }
     const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
+    track(await ctx.tool.transform(editor => {
+      function add(name: string, description: string, read: () => Promise<unknown>) {
+        editor.add({
+          name, description,
+          options: { codemode: true, pinned: false },
+          input: { type: 'object', properties: {}, additionalProperties: false },
+          async execute() {
+            if (!key) return { content: JSON.stringify({ error: 'not_configured' }) };
+            try {
+              if (signal.aborted) throw Error('Closed');
+              return { content: JSON.stringify(await read()) };
+            } catch {
+              return { content: JSON.stringify({ error: 'unavailable' }) };
+            }
+          },
+        });
+      }
+      add('turngate_refresh_models', 'Refresh this workspace’s Turngate model picker. Returns JSON with connected, models and any cache warning.',
+        () => run('/refresh'));
+      add('turngate_get_usage', 'Read Turngate Host daily totals, unsaved flag and vendor quotas as JSON. Null today means unavailable.', async () => {
+        const [daily, plans] = await Promise.all([usage.today(), usage.quotas()]);
+        return { ...daily, ...plans };
+      });
+    }));
+    track(await ctx.session.hook('context', event => {
+      event.system.push({ type: 'text', text:
+        'For Turngate, refresh models with turngate_refresh_models or read today’s usage and quotas with turngate_get_usage. '
+        + 'Both take {} and return JSON. In Code Mode search for the unpinned tool by name before calling it. '
+        + 'Report stale models, unsaved totals and missing data explicitly; unavailable usage is not zero.' });
+    }));
     async function followModels() {
       for await (const _ of ctx.event.subscribe({ types: ['model.updated'], signal })) {
         if (signal.aborted) break;

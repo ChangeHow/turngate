@@ -803,8 +803,8 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     for (const secret of [key, localToken]) assert.ok(!JSON.stringify(published).includes(secret));
     assert.ok(!Object.values(process.env).includes(key));
     assert.equal(reloads, 1);
-    assert.equal(hooks.length, 1);
-    for (const { name, fn, options } of hooks) {
+    assert.deepEqual(hooks.map(h => h.name), ['retry', 'context']);
+    for (const { name, fn, options } of hooks.filter(h => h.name === 'retry')) {
       assert.equal(name, 'retry');
       assert.equal(options.providerID, 'turngate');
       const event = { decision: { retry: true, delay: 1000 } };
@@ -835,15 +835,20 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
 });
 
 function transportContext(options = { gatewayURL: 'local', apiKey: key }) {
+  const tools = new Map();
   const transforms = [], hooks = [], shellHooks = [];
   const methods = new Map();
   let integration;
   let disposed = 0;
   const registration = () => ({ dispose: async () => { disposed++; } });
   return {
-    transforms, methods, hooks, shellHooks, disposed: () => disposed,
+    tools, transforms, methods, hooks, shellHooks, disposed: () => disposed,
     ctx: {
       options,
+      tool: { transform: async fn => {
+        fn({ add: tool => tools.set(tool.name, tool) });
+        return registration();
+      } },
       integration: {
         transform: async fn => {
           integration = fn;
@@ -895,6 +900,40 @@ async function modelWorkspaces(t, ...contexts) {
   const page = (path, input = {}) => call(dir, input, path);
   return { close, dir, source, observed, page };
 }
+
+test('unpinned Code Mode tools refresh the picker and retain partial usage without exposing credentials', async t => {
+  const { ctx, tools, hooks } = transportContext();
+  const { source, observed } = await modelWorkspaces(t, ctx);
+  const system = [];
+  hooks.find(h => h.name === 'context').fn({ system });
+  async function invoke(name) {
+    const tool = tools.get(name);
+    assert.deepEqual(tool.options, { codemode: true, pinned: false });
+    assert.ok(system.some(part => part.text.includes(name)));
+    const { content } = await tool.execute({});
+    assert.ok(!content.includes(key));
+    return JSON.parse(content);
+  }
+  source['/models'] = { data: routes };
+  const refreshed = await invoke('turngate_refresh_models');
+  assert.equal(refreshed.connected, true);
+  assert.equal(refreshed.models.length, routes.length);
+  assert.equal((await ctx.model.list()).data.length, routes.length);
+  source['/models'] = new Error(key);
+  const stale = await invoke('turngate_refresh_models');
+  assert.ok(stale.warning);
+  assert.deepEqual(stale.models, refreshed.models);
+  source['/usage'] = { ...usage, unsaved: true };
+  const daily = await invoke('turngate_get_usage');
+  assert.equal(daily.today.Calls, 3);
+  assert.equal(daily.unsaved, true);
+  assert.equal(daily.quotas.find(q => q.label === 'GLM').status, 'unavailable');
+  source['/usage'] = new Error(key);
+  const partial = await invoke('turngate_get_usage');
+  assert.equal(partial.today, null);
+  assert.deepEqual(partial.quotas, daily.quotas);
+  assert.ok(observed.every(r => r.url.startsWith(baseURL) && !r.options.body));
+});
 
 test('a restarted workspace shows scoped cached models before the live catalog and removes revoked access', async t => {
   const first = transportContext(), next = transportContext();
@@ -1052,7 +1091,7 @@ test('transport options and original device key bind discovery, native providers
     await cleanup();
     await cleanup();
     assert.equal(closed, 1);
-    assert.equal(context.disposed(), 4);
+    assert.equal(context.disposed(), 6);
   } finally {
     await cleanup?.();
     globalThis.fetch = savedFetch;
@@ -1084,6 +1123,7 @@ test('initialization failure closes the transport and incomplete remote options 
     assert.equal(incomplete.transforms.length, 0);
     const missing = transportContext({ apiKey: key });
     const close = await plugin.setup(missing.ctx);
+    assert.deepEqual(JSON.parse((await missing.tools.get('turngate_get_usage').execute({})).content), { error: 'not_configured' });
     await close();
     const invalidKey = transportContext({ apiKey: 'short' });
     const cleanup = await plugin.setup(invalidKey.ctx, async () => { assert.fail('An invalid key must not open a transport'); });

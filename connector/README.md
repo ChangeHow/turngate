@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.7` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.8` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.7
+https://github.com/ChangeHow/turngate.git#v0.2.8
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -39,6 +39,13 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 在 **Settings → Usage → Turngate** 勾选「在工作状态面板中显示」。手动展开「用量」和 Turngate，按 GLM、GPT、DeepSeek 的固定顺序查看额度。切换对话或模型时列表不变。剩余或已用比例、重置时刻或倒计时沿用 OpenChamber 的设置。
 
 只列出厂商提供的有效窗口，`0%` 和重置时间会保留。人民币余额按原始精度展示，例如 `¥12 840.75`。当所有厂商都没返回可用额度时，扩展清空额度行，OpenChamber 可能仍显示空状态。网关连接失败时，宿主可能保留上次读数并提示刷新失败。
+
+# Agent 工具
+
+从 `v0.2.8` 起，可直接说「刷新 Turngate 模型」或「查一下 Turngate 今天用了多少，还剩多少额度」。两个工具均接收 `{}`，返回 JSON，支持 Code Mode，默认不固定。启用 Code Mode 时先按名称搜索。
+
+- `turngate_refresh_models` 刷新当前工作区的模型列表。若使用缓存，请留意 `warning`。
+- `turngate_get_usage` 返回 Host 当日汇总、未落盘标记和各厂商额度。`today: null` 表示暂时无法读取。
 
 # 侧栏
 
@@ -119,7 +126,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.7 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.8 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

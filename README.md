@@ -21,10 +21,12 @@ Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账�
 
 Connector `0.2.7` 支持手机端 Side Panel 和 Pages。手机上可从会话列表的「更多」菜单选择 **Turngate** 全屏打开。搭配 OpenCode 2.6.7 及以上版本时，GPT-6.3 Astra 普通版和 Fast 均支持 [Persistent 档位](connector/README.md#模型族与推理档位)。从 `0.2.1` 或更早版本升级时，检查引用旧 Provider ID 的配置，详见[升级说明](connector/README.md#升级到单一分组)。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.7` 换成 `#latest`。
+从 `0.2.8` 起，可直接让 Agent 刷新 Turngate 模型或查询今日用量和额度。
+
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.8` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.7
+https://github.com/ChangeHow/turngate.git#v0.2.8
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：

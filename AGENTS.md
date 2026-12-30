@@ -23,6 +23,10 @@ applications on every protocol change.
 
 # Verification
 
+All Connector agent tools must support Code Mode and remain unpinned
+(`options: { codemode: true, pinned: false }`). Return JSON for both success
+and failure. Verify discovery and execution without exposing credentials.
+
 Run `gofmt`, `go vet ./...` and `go test -race ./...` in both Go modules.
 Build the connector, run `node --test connector/test.mjs` and the cross-process
 contract checks (`make check`). Use synthetic upstreams and temporary

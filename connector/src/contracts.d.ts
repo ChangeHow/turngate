@@ -129,6 +129,15 @@ export interface ProviderEditor {
 // The narrow V2 surface this plugin consumes. Runtime contracts are also checked against the host SDK.
 export interface PluginContext {
   app: { version: string };
+  tool: {
+    transform(callback: (editor: { add(definition: {
+      name: string;
+      description: string;
+      options: { codemode: true; pinned: false };
+      input: { type: 'object'; properties: Record<string, never>; additionalProperties: false };
+      execute(): Promise<{ content: string }>;
+    }): void }) => void): Promise<Registration | void>;
+  };
   options?: Record<string, unknown>;
   integration: {
     transform(callback: (editor: {
@@ -145,6 +154,7 @@ export interface PluginContext {
     subscribe(options: { types: ['model.updated']; signal: AbortSignal }): AsyncIterable<unknown>;
   };
   session: {
+    hook(name: 'context', callback: (event: { system: { type: 'text'; text: string }[] }) => void): Promise<Registration | void>;
     hook(name: 'retry', callback: (event: { decision: { retry: false } | { retry: true; delay: number } }) => void,
       options: { providerID: string }): Promise<Registration | void>;
   };
