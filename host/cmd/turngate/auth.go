@@ -6,11 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
-	"runtime"
 	"strings"
-	"syscall"
 
 	"charm.land/huh/v2"
 	"github.com/spf13/cobra"
@@ -62,13 +58,7 @@ func inventory(p accounts.Profile) string {
 func authCommand(i installation) *cobra.Command {
 	auth := &cobra.Command{
 		Use: "auth", Short: "管理本机厂商账号",
-		PersistentPreRunE: func(*cobra.Command, []string) error {
-			if runtime.GOOS != "darwin" || !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*turngate[a-zA-Z0-9.-]*$`).MatchString(i.Label) ||
-				i.Port < 1 || i.Port > 65535 {
-				return errors.New("账号管理需要本机已安装的 Turngate macOS LaunchAgent")
-			}
-			return nil
-		},
+		PersistentPreRunE: func(*cobra.Command, []string) error { return i.requireAgent() },
 	}
 	var headless bool
 	login := &cobra.Command{
@@ -259,15 +249,11 @@ func (i installation) changeAccounts(opts *loginOptions) error {
 	if err := interactive(); err != nil {
 		return err
 	}
-	// Serialize local editors through the existing private installation file.
-	lock, err := os.Open(filepath.Join(i.dir, "settings.json"))
+	lock, err := i.lockSettings()
 	if err != nil {
-		return errors.New("无法读取 Host 设置")
+		return err
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errors.New("已有另一个终端在管理账号")
-	}
 	if err := ensureKeychain(); err != nil {
 		return err
 	}

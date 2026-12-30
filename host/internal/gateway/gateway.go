@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/subtle"
@@ -37,15 +38,17 @@ type routing struct {
 }
 
 type gateway struct {
-	active  atomic.Pointer[routing]
-	reload  sync.Mutex
-	reloads atomic.Uint64
-	env     func(string) string
-	keys    []string
-	devices devicekey.Dir
-	events  events
-	stats   *ledger
-	client  *http.Client
+	active     atomic.Pointer[routing]
+	reload     sync.Mutex
+	reloads    atomic.Uint64
+	pid        int // PID of the listener process signaled by the local CLI.
+	env        func(string) string
+	keys       []string
+	devices    devicekey.Dir
+	events     events
+	stats      *ledger
+	client     *http.Client
+	quotaReads sync.WaitGroup
 }
 
 func jsonOut(w http.ResponseWriter, v any) {
@@ -53,7 +56,7 @@ func jsonOut(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func (g *gateway) authorized(req *http.Request) bool {
+func (g *gateway) Authorized(req *http.Request) bool {
 	values := req.Header.Values("Authorization")
 	if len(values) != 1 {
 		return false
@@ -121,15 +124,49 @@ func (u *uploadReader) Read(p []byte) (int, error) {
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	start := time.Now()
+	g.ServeRequest(w, req, req.TLS != nil)
+}
+
+func responseHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	// OpenCode's one-shot generation runs outside the session retry hook.
 	w.Header().Set("X-Should-Retry", "false")
-	if !g.authorized(req) {
-		g.events.add("unauthorized", "", 401, time.Since(start))
-		http.Error(w, "unauthorized", 401)
+}
+
+func (g *gateway) unauthorized(w http.ResponseWriter, start time.Time) {
+	responseHeaders(w)
+	g.events.add("unauthorized", "", 401, time.Since(start))
+	http.Error(w, "unauthorized", 401)
+}
+
+// net/http only watches for a disconnect after reading the body. While
+// admission is paused, read the bounded wire bytes so a canceled upload
+// cannot wait unnoticed and be submitted after the handoff. The serving
+// generation still checks the device again and enforces the decoded limit.
+func (g *gateway) BufferUpload(w http.ResponseWriter, req *http.Request) bool {
+	start := time.Now()
+	if !g.Authorized(req) {
+		g.unauthorized(w, start)
+		return false
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
+	if err != nil {
+		responseHeaders(w)
+		http.Error(w, "invalid body", 400)
+		return false
+	}
+	req.Body = io.NopCloser(bytes.NewReader(b))
+	return true
+}
+
+// The listener process determines the ingress, including after an upgrade.
+func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay bool) {
+	start := time.Now()
+	if !g.Authorized(req) {
+		g.unauthorized(w, start)
 		return
 	}
+	responseHeaders(w)
 	path := req.URL.Path
 	if req.Method == "GET" {
 		switch path {
@@ -138,11 +175,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			r := g.active.Load()
 			list := modelList{Data: r.models}
 			if r.discovery != nil {
-				if req.TLS == nil && req.URL.Query().Get("configured") == "1" {
+				if !relay && req.URL.Query().Get("configured") == "1" {
 					// Only the loopback CLI needs the activation receipt.
-					list.Revision, list.Reloads, list.PID = &r.profile.Revision, attempt, os.Getpid()
+					list.Revision, list.Reloads, list.PID = &r.profile.Revision, attempt, g.pid
 				} else {
-					list = g.discover(req.Context(), r)
+					_, list = g.discover(req.Context(), r)
 				}
 			}
 			g.events.add("models", "", 200, time.Since(start))
@@ -170,7 +207,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	uploadStart := time.Now()
 	b, err := readBody(req)
 	x := transfer{start: start, upload: time.Since(uploadStart), received: upload.n, via: "local", format: "none", stage: "dispatch"}
-	if req.TLS != nil {
+	if relay {
 		x.via = "relay"
 	}
 	var obj map[string]json.RawMessage
@@ -185,11 +222,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	var model string
 	json.Unmarshal(obj["model"], &model)
-	current := g.active.Load()
-	for _, r := range current.snapshot().Data {
-		if path != "/v1"+r.Path || model != r.ID {
-			continue
-		}
+	current, r, status := g.resolve(req.Context(), path, model)
+	if req.Context().Err() != nil {
+		return
+	}
+	switch status {
+	case http.StatusServiceUnavailable:
+		g.events.add("catalog_unavailable", "", status, time.Since(start))
+		http.Error(w, "model catalog unavailable", status)
+	case http.StatusNotFound:
+		g.events.add("unknown_model", "", status, time.Since(start))
+		http.Error(w, "unknown model or protocol", status)
+	case http.StatusOK:
 		// Identify the matched route even for a rejected request. Connector
 		// can attribute timings without inspecting an opaque model payload.
 		w.Header().Set("Turngate-Model", r.ID)
@@ -215,9 +259,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		// A large upload can outlive a revocation. Re-check before dispatch.
-		if g.devices != "" && !g.authorized(req) {
-			g.events.add("unauthorized", "", 401, time.Since(start))
-			http.Error(w, "unauthorized", 401)
+		if g.devices != "" && !g.Authorized(req) {
+			g.unauthorized(w, start)
+			return
+		}
+		if req.Context().Err() != nil {
 			return
 		}
 		group := current.billingFor(r, tier, upstream)
@@ -300,10 +346,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		default:
 			outcome = "completed"
 		}
-		return
 	}
-	g.events.add("unknown_model", "", 404, time.Since(start))
-	http.Error(w, "unknown model or protocol", 404)
 }
 
 // New constructs one routing table and ledger for both ingress paths.
@@ -335,7 +378,7 @@ func NewWithCodex(env func(string) string, source codexToken) (*gateway, error) 
 		}
 		access[k] = true
 	}
-	g := &gateway{keys: keys, devices: devices, env: env,
+	g := &gateway{keys: keys, devices: devices, env: env, pid: os.Getpid(),
 		client: &http.Client{Timeout: 15 * time.Minute, CheckRedirect: noRedirect}}
 	if env("GATEWAY_KEYCHAIN_SERVICE") != "" {
 		if err := g.Reload(); err != nil {

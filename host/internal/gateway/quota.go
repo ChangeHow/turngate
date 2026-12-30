@@ -47,7 +47,7 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 		}
 		out[r.Vendor] = allowance{Status: "unavailable"}
 		pending++
-		go func() { ch <- result{r.Vendor, read(ctx, g.client)} }()
+		g.quotaReads.Go(func() { ch <- result{r.Vendor, read(ctx, g.client)} })
 	}
 collect:
 	for range pending {

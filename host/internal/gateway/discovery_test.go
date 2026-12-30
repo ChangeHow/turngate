@@ -36,6 +36,141 @@ func managedCatalogHost(t *testing.T, service string, p accounts.Profile) *gatew
 	return g
 }
 
+func TestColdModelPOST(t *testing.T) {
+	g := managedCatalogHost(t, "cold", accounts.Profile{Codex: "fixture-codex", GPTModels: "gpt-5.6-luna"})
+	const body = `{"model":"gpt-6.3-astra","stream":true}`
+	var gets, posts atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		if r.Method == "GET" {
+			if gets.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6.3-astra","visibility":"list"}]}`))}
+		}
+		posts.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}
+	})
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- callGateway(g, "/v1/responses", benchKey, body) }()
+	select {
+	case w := <-first:
+		t.Fatalf("first POST before discovery: HTTP %d", w.Code)
+	case <-started:
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+benchKey)
+	g.ServeHTTP(httptest.NewRecorder(), req)
+	if ctx.Err() == nil || posts.Load() != 0 {
+		t.Error("canceled POST did not wait for discovery or reached vendor")
+	}
+	picker := make(chan *httptest.ResponseRecorder, 1)
+	go func() { picker <- callGateway(g, "/v1/models", benchKey, "") }()
+	close(release)
+	if w := <-first; w.Code != 200 || w.Body.String() != response {
+		t.Fatalf("cold POST did not complete: HTTP %d", w.Code)
+	}
+	if w := <-picker; !strings.Contains(w.Body.String(), "gpt-6.3-astra") || gets.Load() != 1 || posts.Load() != 1 {
+		t.Fatalf("shared catalog: %d lookups, %d POSTs", gets.Load(), posts.Load())
+	}
+	if c := g.stats.days[today()]["gpt"]; c.Calls != 1 || c.Measured != 1 {
+		t.Fatalf("cold usage: %+v", c)
+	}
+}
+
+func TestColdCatalogUnavailable(t *testing.T) {
+	g := managedCatalogHost(t, "unavailable", accounts.Profile{DeepSeek: "fixture-deepseek"})
+	var calls atomic.Int32
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		calls.Add(1)
+		if r.Method != "GET" {
+			t.Error("model dispatched with unknown availability")
+		}
+		return &http.Response{StatusCode: 503, Body: http.NoBody}
+	})
+	for range 2 {
+		w := callGateway(g, "/v1/chat/completions", benchKey, `{"model":"deepseek-v4-pro"}`)
+		if w.Code != 503 || w.Header().Get("X-Should-Retry") != "false" {
+			t.Fatalf("catalog outage returned HTTP %d", w.Code)
+		}
+	}
+	if len(g.stats.days) != 0 || calls.Load() != 1 {
+		t.Fatal("catalog outage was billed or bypassed the discovery cache")
+	}
+}
+
+func TestColdRouteBoundaries(t *testing.T) {
+	g := managedCatalogHost(t, "boundaries", accounts.Profile{DeepSeek: "fixture-deepseek"})
+	static := benchGateway(t, "")
+	var calls atomic.Int32
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		calls.Add(1)
+		if r.Method != "GET" || r.URL.Host != "api.deepseek.com" {
+			t.Error("unexpected dispatch")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}
+	})
+	static.client.Transport = g.client.Transport
+	const chat = "/v1/chat/completions"
+	const body = `{"model":"deepseek-v4-pro"}`
+	for _, w := range []*httptest.ResponseRecorder{
+		callGateway(static, chat, benchKey, body),
+		callGateway(g, "/v1/responses", benchKey, body),
+		callGateway(g, chat, benchKey, `{"model":"glm-other"}`),
+	} {
+		if w.Code != 404 {
+			t.Errorf("unroutable request returned HTTP %d", w.Code)
+		}
+	}
+	if w := callGateway(g, chat, "invalid", body); w.Code != 401 || calls.Load() != 0 {
+		t.Fatal("an unauthorized, unconfigured or wrong-protocol request triggered discovery")
+	}
+	// An explicit withdrawal must also remove the initial fallback.
+	for _, data := range []string{body, `{"model":"deepseek-flash"}`} {
+		if w := callGateway(g, chat, benchKey, data); w.Code != 404 {
+			t.Errorf("empty catalog returned HTTP %d", w.Code)
+		}
+	}
+	if calls.Load() != 1 || len(g.stats.days)+len(static.stats.days) != 0 {
+		t.Fatal("unknown or withdrawn models triggered billing or repeated discovery")
+	}
+}
+
+func TestColdPOSTDuringAccountChange(t *testing.T) {
+	const service = "cold-switch"
+	old := accounts.Profile{DeepSeek: "initial-credential"}
+	next := accounts.Profile{DeepSeek: "replacement-credential"}
+	g := managedCatalogHost(t, service, old)
+	var gets, posts atomic.Int32
+	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
+		data := `{"data":[{"id":"deepseek-v4-pro"}]}`
+		if r.Method == "GET" {
+			if gets.Add(1) == 1 {
+				if accounts.Write(service, accounts.Active, next) != nil || g.Reload() != nil {
+					t.Error("account switch failed")
+				}
+			}
+		} else {
+			posts.Add(1)
+			if r.Header.Get("Authorization") != "Bearer "+next.DeepSeek {
+				t.Error("model submitted with the superseded account")
+			}
+			data = `{"usage":{"prompt_tokens":2,"completion_tokens":1}}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}
+	})
+	w := callGateway(g, "/v1/chat/completions", benchKey, `{"model":"deepseek-v4-pro"}`)
+	if w.Code != 200 || gets.Load() != 2 || posts.Load() != 1 || g.stats.days[today()]["deepseek"].Measured != 1 {
+		t.Fatalf("cold switch: HTTP %d, lookups %d, submissions %d", w.Code, gets.Load(), posts.Load())
+	}
+}
+
 func TestCatalogWaiterHonorsDeadline(t *testing.T) {
 	g := managedCatalogHost(t, "slow-catalog", accounts.Profile{DeepSeek: "fixture-deepseek"})
 	started, release := make(chan struct{}), make(chan struct{})

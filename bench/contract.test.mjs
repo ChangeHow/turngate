@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { randomBytes, X509Certificate } from 'node:crypto';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { readdir, readFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, rename } from 'node:fs/promises';
+import { get as httpsGet } from 'node:https';
 import { connect, createServer } from 'node:net';
 import { test } from 'node:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
@@ -166,7 +167,7 @@ test('managed inventory expands a saved Luna profile and routes every advertised
 });
 
 test('a managed provider reload preserves a live tool stream, discovered routes, pairing and accounting', async t => {
-  const c = await cluster({ managed: 'reload', paired: true });
+  const c = await cluster({ managed: 'reload', paired: true, upgrade: true });
   t.after(c.close);
   const localKey = c.manage('keys', 'issue-local', 'Receipt');
   const receipt = () => json(c.local, '/v1/models?configured=1', localKey);
@@ -182,9 +183,12 @@ test('a managed provider reload preserves a live tool stream, discovered routes,
   assert.equal(stream.status, 200);
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
   assert.match((await reader.read()).value, /tool_calls/);
+  const pending = await c.upgrade();
+  await pending('draining');
   assert.equal((await fetch(c.upstream + '/stage-providers', { method: 'POST' })).status, 204);
   assert.equal((await post(c, body({ model: 'glm-5.4' }))).status, 404);
   c.reloadAccounts();
+  await pending('rejected');
   const afterReload = await eventually(async () => {
     const next = await receipt();
     return next.revision === 'b'.repeat(32) && next.reloads > before.reloads && next;
@@ -212,6 +216,262 @@ test('a managed provider reload preserves a live tool stream, discovered routes,
   assert.equal(total(days, 'deepseek').Interrupted, 0);
   assert.equal(total(days, 'glm').Measured, 1);
   assert.equal((await stats(c)).requests, 3);
+});
+
+const adopting = c => eventually(async () => (await stats(c)).activating, 'candidate at final handoff');
+async function activate(c) {
+  const res = await fetch(c.upstream + '/activate', { method: 'POST', signal: AbortSignal.timeout(3000) });
+  assert.equal(res.status, 204);
+}
+
+async function upgradeReceipt(c, key = c.key) {
+  const res = await get(c.local, '/v1/models?configured=1', key);
+  await res.arrayBuffer();
+  return res.headers.get('turngate-upgrade');
+}
+
+test('Host upgrade drains a live tool call, preserves the tunnel and transfers the final ledger once', async t => {
+  const c = await cluster({ managed: 'upgrade', upgrade: true });
+  t.after(c.close);
+  const receipt = () => json(c.local, '/v1/models?configured=1', c.key);
+  const before = await receipt();
+  assert.equal(await upgradeReceipt(c), 'worker-v1 0 initial');
+  const gpt = body({ model: 'gpt-6.3-astra', stream: true });
+  // A cached picker can submit the first POST before any catalog GET.
+  const tool = body({ model: 'deepseek-v4-pro', _fixture: 'tool', tools: [{ name: 'read' }] });
+  const old = await post(c, tool);
+  assert.equal(old.status, 200);
+  const reader = old.body.pipeThrough(new TextDecoderStream()).getReader();
+  const first = await reader.read();
+  assert.match(first.value, /tool_calls/);
+  const wait = await c.upgrade();
+  await wait('draining');
+  // A long stream must not block another device or require an idle traffic timer.
+  assert.equal((await json(c.baseURL, '/quota', c.key)).gpt.status, 'ok');
+  assert.match(await (await post(c, gpt, '/responses')).text(), /response.completed/);
+  assert.equal(total((await usage(c)).days, 'deepseek').Calls, 0);
+  assert.equal((await fetch(c.upstream + '/release-tool', { method: 'POST' })).status, 204);
+  let text = first.value;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += value;
+  }
+  assert.match(text, /turngate-fixture\.txt[\s\S]*data: \[DONE\]\n\n$/);
+  await adopting(c);
+  const tunnels = await c.metrics();
+  const during = post(c, gpt, '/responses');
+  await eventually(async () => (await c.metrics()).up > tunnels.up, 'new POST sent on existing TLS connection');
+  assert.equal((await stats(c)).requests, 2);
+  await activate(c);
+  await wait('applied');
+  assert.match(await (await during).text(), /response.completed/);
+  const active = await stats(c);
+  assert.ok(active.vendorPID > 0 && active.vendorPID !== before.pid);
+  assert.equal(active.vendorPID, c.workerPID);
+  assert.equal(active.requests, 3);
+  assert.equal(active.catalogs, 1, 'warm dynamic catalog was lost');
+  const after = await receipt();
+  assert.deepEqual(after, before);
+  const digest = createHash('sha256').update(await readFile(c.installed + '.next')).digest('hex');
+  assert.equal(await upgradeReceipt(c), `worker-v1 1 ${digest}`);
+  assert.equal(await upgradeReceipt(c, 'invalid'), null);
+  const reused = await c.metrics();
+  assert.deepEqual([reused.active, reused.closed], [tunnels.active, 0]);
+  // Bypass the adapter's header filtering. A remote device cannot claim
+  // local ingress on the worker hop or read the process receipt.
+  const ca = await readFile(c.options.gatewayCA);
+  const remote = await new Promise((resolve, reject) => {
+    httpsGet(`https://${c.options.relayAddress}/v1/models?configured=1`, {
+      agent: false, ca, servername: c.options.gatewayServerName, signal: AbortSignal.timeout(5000),
+      headers: { authorization: `Bearer ${c.key}`, host: 'local', 'x-forwarded-host': 'local' },
+    }, resolve).on('error', reject);
+  });
+  assert.equal(remote.statusCode, 200);
+  assert.equal(remote.headers['turngate-upgrade'], undefined);
+  let remoteBody = '';
+  for await (const chunk of remote) remoteBody += chunk;
+  assert.deepEqual(Object.keys(JSON.parse(remoteBody)), ['data']);
+  assert.equal((await get(c.local, '/health', 'invalid')).status, 401);
+  const held = body({ model: 'deepseek-flash', _fixture: 'hold' });
+  const ctrl = new AbortController();
+  const stream = await post(c, held, chat, AbortSignal.any([ctrl.signal, AbortSignal.timeout(8000)]));
+  const pending = stream.body.getReader();
+  assert.ok((await pending.read()).value.length);
+  const again = await c.upgrade();
+  await again('draining');
+  ctrl.abort();
+  await assert.rejects(pending.read());
+  await adopting(c);
+  await activate(c);
+  await again('applied');
+  assert.equal(await upgradeReceipt(c), `worker-v1 2 ${digest}`);
+  await eventually(async () => (await stats(c)).cancellations === 1, 'original vendor canceled exactly once');
+  assert.match(await (await post(c, gpt, '/responses')).text(), /response.completed/);
+  const last = await stats(c);
+  assert.ok(last.vendorPID > 0 && last.vendorPID !== active.vendorPID && last.vendorPID !== before.pid);
+  assert.equal(last.requests, 5);
+  c.reloadAccounts();
+  await eventually(async () => {
+    const r = await receipt();
+    return r.pid === before.pid && r.reloads > before.reloads;
+  }, 'account reload on new worker');
+  const { days, unsaved } = await usage(c);
+  assert.equal(unsaved, false);
+  assert.deepEqual(total(days, 'gpt'), {
+    Calls: 3, Measured: 3, Failures: 0, Interrupted: 0, Input: 300, Output: 6, Cached: 30, Bytes: 3 * gpt.length,
+  });
+  assert.deepEqual(total(days, 'deepseek'), {
+    Calls: 2, Measured: 1, Failures: 1, Interrupted: 1, Input: 19, Output: 4, Cached: 12, Bytes: tool.length + held.length,
+  });
+  assert.deepEqual(JSON.parse(await readFile(c.ledger, 'utf8')), days);
+  assert.match(c.report('--provider', 'codex', '--model', 'gpt-6.3-astra').replace(/\s+/g, ' '), /promax\) gpt-6.3-astra standard 3 0 0 3 300 6 30 306/);
+});
+
+test('a live worker retains unsaved counts and resumes when the successor cannot reopen the ledger', async t => {
+  const c = await cluster({ managed: 'upgrade', upgrade: true });
+  t.after(c.close);
+  const send = async () => {
+    const res = await post(c, body({ model: 'deepseek-v4-pro' }));
+    assert.match(await res.text(), /data: \[DONE\]\n\n$/);
+    return (await stats(c)).vendorPID;
+  };
+  const initial = await send();
+  const first = await c.upgrade();
+  await adopting(c);
+  await activate(c);
+  await first('applied');
+  // An unsafe details directory lets totals commit but keeps the minute
+  // breakdown dirty in the live worker. Discarding it would lose usage.
+  await chmod(c.ledger + '.d', 0o755);
+  const active = await send();
+  assert.ok(active > 0 && active !== initial);
+  assert.equal((await usage(c)).unsaved, true);
+  const dirty = await c.upgrade();
+  await dirty('draining');
+  await dirty('rejected');
+  assert.equal((await usage(c)).unsaved, true);
+  await chmod(c.ledger + '.d', 0o700);
+  assert.equal(await send(), active);
+  assert.equal((await usage(c)).unsaved, false);
+
+  const missing = await c.upgrade();
+  await adopting(c);
+  // Remove the synthetic totals only between preflight and the final read.
+  // The running generation still owns its in-memory ledger.
+  await rename(c.ledger, c.ledger + '.held');
+  try {
+    await activate(c);
+    await missing('rejected');
+  } finally {
+    await rename(c.ledger + '.held', c.ledger);
+  }
+  assert.equal(await send(), active);
+  const { days, unsaved } = await usage(c);
+  assert.equal(unsaved, false);
+  assert.equal(total(days, 'deepseek').Measured, 4);
+  assert.deepEqual(JSON.parse(await readFile(c.ledger, 'utf8')), days);
+  assert.match(c.report('--model', 'deepseek-v4-pro').replace(/\s+/g, ' '), /standard 4 0 0 4 49380 1116 36000/);
+  assert.equal((await stats(c)).requests, 4);
+  assert.equal((await c.metrics()).closed, 0);
+});
+
+test('a stalled adoption releases queued reads and POSTs to the original worker before client timeout', async t => {
+  const c = await cluster({ managed: 'upgrade', upgrade: true });
+  t.after(c.close);
+  const first = await c.upgrade();
+  await adopting(c);
+  await activate(c);
+  await first('applied');
+  const serving = c.workerPID;
+  const before = await json(c.baseURL, '/models', c.key);
+  const stalled = await c.upgrade();
+  await adopting(c);
+  // Leave the second candidate blocked in its final read. Use the real
+  // Connector deadline and require the previous worker to resume dispatch.
+  const [models, answer] = await Promise.all([
+    getJSON('/models', c.key, t.signal, fetch, c.baseURL),
+    post(c, body({ model: 'deepseek-v4-pro' })),
+  ]);
+  assert.deepEqual(models.data, before);
+  assert.match(await answer.text(), /data: \[DONE\]\n\n$/);
+  await stalled('rejected');
+  const { requests, vendorPID } = await stats(c);
+  assert.equal(vendorPID, serving);
+  assert.equal(requests, 1);
+  assert.equal(total((await usage(c)).days, 'deepseek').Measured, 1);
+  assert.equal((await c.metrics()).closed, 0);
+});
+
+test('canceling a queued POST or revoking its device during handoff prevents dispatch and billing', async t => {
+  const c = await cluster({ managed: 'upgrade', upgrade: true, paired: true });
+  t.after(c.close);
+  const secondKey = c.manage('keys', 'issue', 'Second');
+  const adapter = await openTransport(c.options, secondKey);
+  t.after(adapter.close);
+  await json(c.baseURL, '/models', c.key);
+  await json(adapter.baseURL, '/models', secondKey);
+  const wait = await c.upgrade();
+  await adopting(c);
+  const ctrl = new AbortController();
+  const request = body({ model: 'deepseek-v4-pro' });
+  const before = await c.metrics();
+  const canceled = assert.rejects(post(c, request, chat, ctrl.signal), { name: 'AbortError' });
+  await eventually(async () => (await c.metrics()).up > before.up, 'queued request sent');
+  ctrl.abort();
+  await canceled;
+  await eventually(async () => (await c.metrics()).closed > before.closed, 'canceled tunnel closed');
+  const sent = (await c.metrics()).up;
+  const revoked = post({ baseURL: adapter.baseURL, key: secondKey }, request);
+  await eventually(async () => (await c.metrics()).up > sent, 'second device POST sent');
+  const id = c.manage('keys', 'list').split('\n').find(s => s.endsWith('\tSecond')).split('\t')[0];
+  c.manage('keys', 'revoke', id);
+  await activate(c);
+  await wait('applied');
+  assert.equal((await revoked).status, 401);
+  assert.match(await (await post(c, request)).text(), /data: \[DONE\]\n\n$/);
+  assert.equal((await stats(c)).requests, 1);
+  assert.equal(total((await usage(c)).days, 'deepseek').Calls, 1);
+});
+
+test('production Host rejects a failed candidate and upgrades on the original TLS connection', async t => {
+  const c = await cluster({ production: true, upgrade: true });
+  t.after(c.close);
+  const models = () => json(c.baseURL, '/models', c.key);
+  const initial = await models();
+  const failed = await c.upgrade({ invalid: true });
+  await failed('rejected');
+  assert.equal(await upgradeReceipt(c), 'worker-v1 1 rejected');
+  assert.deepEqual(await models(), initial);
+  const ready = await c.upgrade();
+  await ready('applied');
+  assert.deepEqual(await models(), initial);
+  assert.deepEqual(await json(c.local, '/health', c.key), { ok: true });
+  const { active, closed } = await c.metrics();
+  assert.deepEqual({ active, closed }, { active: 1, closed: 0 });
+});
+
+test('an exited worker never falls back to the retired ledger or replays an in-flight POST', async t => {
+  const c = await cluster({ managed: true, upgrade: true });
+  t.after(c.close);
+  const request = body({ model: 'deepseek-v4-pro' });
+  await (await c.upgrade())('applied');
+  assert.match(await (await post(c, request)).text(), /data: \[DONE\]\n\n$/);
+  const held = await post(c, body({ model: 'deepseek-v4-pro', _fixture: 'hold' }));
+  const reader = held.body.getReader();
+  assert.ok((await reader.read()).value.length > 0);
+  const interrupted = assert.rejects(reader.read());
+  const s = await stats(c);
+  assert.equal(s.requests, 2);
+  assert.ok(c.workerPID > 0 && c.workerPID === s.vendorPID);
+  process.kill(c.workerPID, 'SIGKILL');
+  await interrupted;
+  await eventually(() => c.stopped, 'supervisor exited with the worker');
+  await c.restartHost();
+  assert.equal((await stats(c)).requests, 0);
+  assert.equal(total((await usage(c)).days, 'deepseek').Measured, 1);
+  assert.match(await (await post(c, request)).text(), /data: \[DONE\]\n\n$/);
+  assert.equal(total((await usage(c)).days, 'deepseek').Measured, 2);
 });
 
 test('plugin discovery, native streams, partial quota and shared persisted accounting', async t => {

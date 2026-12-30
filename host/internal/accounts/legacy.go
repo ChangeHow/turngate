@@ -228,8 +228,20 @@ func (s *LegacySource) Token(ctx context.Context) (string, error) {
 	}
 }
 
-// After both listeners stop, join any in-flight rotation before LaunchAgent
-// starts the next process. Never start a refresh just to shut down.
-func (s *LegacySource) Wait() {
-	s.group.Do("codex", func() (any, error) { return nil, context.Canceled })
+// Once dispatch has stopped, join even a canceled waiter's rotation. An
+// upgrade can abandon the wait, but never cancel a Keychain write.
+func (s *LegacySource) Wait(ctx context.Context) error {
+	saved := make(chan error, 1)
+	go func() {
+		s.group.Do("codex", func() (any, error) { return nil, context.Canceled })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		saved <- s.persist()
+	}()
+	select {
+	case err := <-saved:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

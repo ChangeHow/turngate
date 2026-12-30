@@ -1,44 +1,20 @@
 package gateway
 
 import (
+	"context"
 	"errors"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
 
 	"github.com/ChangeHow/turngate/host/internal/accounts"
-	"github.com/ChangeHow/turngate/host/internal/diagnostics"
 )
 
-// Only the local service manager signals a change. Join both a pending
-// reload and any token rotation when the two listeners shut down.
-func (g *gateway) WatchAccounts() func() {
-	if g.env("GATEWAY_KEYCHAIN_SERVICE") == "" {
-		return func() {}
+func (g *gateway) Wait(ctx context.Context) error {
+	// A canceled quota handler may return before a reader finishes entering
+	// the shared token source. Join those readers before its final rotation.
+	g.quotaReads.Wait()
+	if source := g.active.Load().legacy; source != nil {
+		return source.Wait(ctx)
 	}
-	changes := make(chan os.Signal, 1)
-	signal.Notify(changes, syscall.SIGUSR2)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range changes {
-			start := time.Now()
-			result := "applied"
-			if err := g.Reload(); err != nil {
-				result = "rejected"
-			}
-			diagnostics.Log.Printf("provider reload %s elapsed_ms=%d", result, time.Since(start).Milliseconds())
-		}
-	}()
-	return func() {
-		signal.Stop(changes)
-		close(changes)
-		<-done
-		if source := g.active.Load().legacy; source != nil {
-			source.Wait()
-		}
-	}
+	return nil
 }
 
 // Reload is called at managed startup and by the local signal handler.

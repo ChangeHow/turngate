@@ -55,9 +55,13 @@ Host 在认证过的模型发现响应中声明支持的编码。远端默认对
 
 [`turngate`](host/cmd/turngate/) 在 Host 本机管理设备校验记录、读取聚合统计和诊断。macOS 账号管理将待启用和正式配置分别存入登录钥匙串。管理命令和服务共用[设备配对](host/internal/devicekey/)及[账号读取](host/internal/accounts/)逻辑。具体操作见[本机管理命令](deploy/README.md#本机管理命令)。
 
-托管 Host 通过 `SIGUSR2` [热加载账号](host/internal/gateway/reload.go)。CLI 使用临时设备密钥从回环入口核对版本、加载次数和初始模型，完成后吊销密钥。新配置验证通过后原子替换路由，保留监听、Relay 连接、设备鉴权、账本和诊断。已经提交的生成请求继续结算。若切换失败，CLI 尝试恢复钥匙串并核对运行中的版本。只有从旧试用启动器首次迁移时需要核对落盘状态和重启。
+托管 Host 通过 `SIGUSR2` [热加载账号](host/internal/gateway/reload.go)。CLI 使用临时设备密钥从回环入口核对版本、加载次数和初始模型，完成后吊销密钥。新配置验证通过后原子替换路由，保留监听、Relay 连接、设备鉴权、账本和诊断。已经提交的生成请求继续结算。若切换失败，CLI 尝试恢复钥匙串并核对运行中的版本。从旧试用启动器首次迁移时需要核对落盘状态和重启。
 
-[模型发现](host/internal/gateway/discovery.go)按账号并行读取 Codex 或 OpenAI API、GLM Coding Plan 和 DeepSeek 的目录。每次更新同时发布选择器目录和请求路由。某一厂商读取失败时保留该账号已有路由，并在响应中标记 `stale`。切换账号时保留未变更厂商的目录，迟到的旧目录不能覆盖新路由。自行部署时保留显式 `*_MODELS` 白名单。
+[平滑升级](deploy/README.md#平滑升级-host)保留原入口进程、Relay 注册和设备 TLS 连接。[入口](host/internal/server/upgrade.go)收到 `SIGUSR1` 后启动同目录下的私有候选程序，通过继承的 Unix socketpair 和 [yamux](host/internal/server/worker.go) 分离控制流及逐请求的 HTTP 流。候选不监听端口、不注册 Relay。账号热加载会取消仍在等待的升级。
+
+原进程预热动态目录，继续服务到在途请求数归零。最终[交接](host/internal/gateway/handoff.go)期间，新请求短暂排队，POST 经鉴权后只在内存中缓冲有大小限制的原始请求体。当前处理进程等额度查询、授权续期和用量写入完成；候选重读钥匙串和账本，核对配置与总账摘要后接收目录缓存、额度快照和加载次数。任一时刻只有一方可以派发和计量。接管前失败由原进程继续服务；接管后处理进程意外退出时，入口退出，由服务管理器从已落盘状态重启，避免使用旧账本或重放请求。
+
+[模型发现](host/internal/gateway/discovery.go)按账号并行读取 Codex 或 OpenAI API、GLM Coding Plan 和 DeepSeek 的目录。每次更新同时发布选择器目录和请求路由。托管模型请求未命中且厂商、协议匹配时，与目录读取共享一次查询，允许设备在冷启动时直接使用缓存的选择。某一厂商读取失败时保留该账号已有路由，并在响应中标记 `stale`。切换账号时保留未变更厂商的目录，迟到的旧目录不能覆盖新路由。自行部署时保留显式 `*_MODELS` 白名单。
 
 GPT 订阅采用 [Codex 设备码授权](https://github.com/openai/codex/blob/main/codex-rs/login/src/device_code_auth.rs)。CLI 在授权后用同一工作区的令牌读取订阅额度，核验成功后才允许保存。Legacy 令牌单独存入钥匙串，正式配置和待启用配置按引用读取。更新其他厂商时两者共享同一份续期记录，重新登录 GPT 时创建独立记录。Host 合并并发续期，写回新令牌后再提交请求，不重放模型 POST。替换授权时先等待旧授权正在进行的续期结束，再停用旧来源。CLI 仅删除正式和待启用配置均不再引用的授权。
 

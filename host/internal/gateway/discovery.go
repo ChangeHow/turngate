@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -37,19 +38,67 @@ func (r *routing) snapshot() modelList {
 	return modelList{Data: r.models}
 }
 
+func (l modelList) find(path, id string) (route, bool) {
+	for _, r := range l.Data {
+		if id == r.ID && path == "/v1"+r.Path {
+			return r, true
+		}
+	}
+	return route{}, false
+}
+
+// A device can submit a cached picker choice before its first GET /models.
+// Only a managed miss joins discovery; never retry a model submission.
+func (g *gateway) resolve(ctx context.Context, path, id string) (*routing, route, int) {
+	current := g.active.Load()
+	if r, ok := current.snapshot().find(path, id); ok {
+		return current, r, http.StatusOK
+	}
+	if current.discovery == nil || !modelID.MatchString(id) {
+		return nil, route{}, http.StatusNotFound
+	}
+	vendor := catalogVendor(id)
+	if vendor == "" || !slices.ContainsFunc(current.models, func(m route) bool {
+		return m.Vendor == vendor && path == "/v1"+m.Path
+	}) {
+		return nil, route{}, http.StatusNotFound
+	}
+	current, list := g.discover(ctx, current)
+	if r, ok := list.find(path, id); ok {
+		return current, r, http.StatusOK
+	}
+	if slices.Contains(list.Stale, vendor) {
+		return nil, route{}, http.StatusServiceUnavailable
+	}
+	return nil, route{}, http.StatusNotFound
+}
+
 // An account can change while a vendor is still answering. Never send a
 // superseded generation to a picker that will cache it for another minute.
-func (g *gateway) discover(parent context.Context, current *routing) modelList {
+func (g *gateway) discover(parent context.Context, current *routing) (*routing, modelList) {
 	deadline := time.Now().Add(5 * time.Second)
 	for parent.Err() == nil && time.Now().Before(deadline) {
 		list := g.refreshCatalog(parent, current, deadline)
 		next := g.active.Load()
 		if next == current {
-			return list
+			return current, list
 		}
 		current = next
 	}
-	return current.snapshot()
+	return current, current.unavailable()
+}
+
+// A waiter can exhaust its deadline before it sees any discovery result
+// for the current account. Its fallback cannot confirm a missing model.
+func (r *routing) unavailable() modelList {
+	list := modelList{Data: r.snapshot().Data}
+	for _, m := range r.models {
+		if !slices.Contains(list.Stale, m.Vendor) {
+			list.Stale = append(list.Stale, m.Vendor)
+		}
+	}
+	sort.Strings(list.Stale)
+	return list
 }
 
 // Coalesce simultaneous workspace reads without holding up generation or
@@ -64,9 +113,12 @@ func (g *gateway) refreshCatalog(parent context.Context, current *routing, deadl
 	case d.refreshing <- struct{}{}:
 		defer func() { <-d.refreshing }()
 	case <-ctx.Done():
-		return current.snapshot()
+		return current.unavailable()
 	}
-	if g.active.Load() != current || time.Now().Before(d.next) || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return current.unavailable()
+	}
+	if g.active.Load() != current || time.Now().Before(d.next) {
 		return current.snapshot()
 	}
 	plans := map[string]plan{}
@@ -123,6 +175,18 @@ var (
 	deepSeekID      = regexp.MustCompile(`^deepseek-[a-zA-Z0-9][a-zA-Z0-9._-]{0,118}$`)
 	glmID           = regexp.MustCompile(`^glm-[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
+
+func catalogVendor(id string) string {
+	switch {
+	case deepSeekID.MatchString(id):
+		return "deepseek"
+	case glmID.MatchString(id):
+		return "glm"
+	case accounts.ValidateModels(id) == nil:
+		return "gpt"
+	}
+	return ""
+}
 
 // Login only needs the IDs. Limits are refreshed with the account catalog.
 func modelIDs(ctx context.Context, client *http.Client, vendor string, p plan) []string {
@@ -197,15 +261,7 @@ func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p pla
 		if !modelID.MatchString(id) || seen[id] || strings.Contains(id, key) || strings.Contains(id, "sk-turngate-") {
 			return
 		}
-		if vendor == "gpt" {
-			if accounts.ValidateModels(id) != nil || !codex && (!responsesFamily.MatchString(id) || otherAPI.MatchString(id)) {
-				return
-			}
-		} else if vendor == "glm" {
-			if !glmID.MatchString(id) {
-				return
-			}
-		} else if !deepSeekID.MatchString(id) {
+		if catalogVendor(id) != vendor || vendor == "gpt" && !codex && (!responsesFamily.MatchString(id) || otherAPI.MatchString(id)) {
 			return
 		}
 		seen[id] = true

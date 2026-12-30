@@ -84,13 +84,31 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 
 **首次从旧试用入口迁移**时，CLI 显示「迁移并启用」。等待生成结束再确认。CLI 会在运行中的试用 Host 上核对账本已落盘，然后重启一次；仍在等待试用绑定的启动器可直接迁移。试用凭据不会迁移。失败时 CLI 尝试还原试用配置，需通过原试用入口重新绑定。
 
-**已有正式账号**时，先确保 `turngate`、`turngate-host` 和安装文件校验值已配套更新。旧进程不支持热加载时，CLI 会保留原服务和待启用配置，需先[升级程序](#撤销与回退)。切换时 CLI 校验安装文件和本机配置回执，通知 Host 重读钥匙串，再核对新版本及初始模型。切换失败时会尝试还原并核验原配置。若提示无法确认恢复，检查 `turngate logs` 中的 `provider reload applied` 或 `provider reload rejected`，并核对设备上的模型。回执仅验证本机配置，无法确认远端连通性或厂商授权范围。
+**已有正式账号**时，先确保 `turngate`、`turngate-host` 和安装文件校验值已配套更新。旧进程不支持热加载时，CLI 会保留原服务和待启用配置，需先[升级程序](#平滑升级-host)。切换时 CLI 校验安装文件和本机配置回执，通知 Host 重读钥匙串，再核对新版本及初始模型。切换失败时会尝试还原并核验原配置。若提示无法确认恢复，检查 `turngate logs` 中的 `provider reload applied` 或 `provider reload rejected`，并核对设备上的模型。回执仅验证本机配置，无法确认远端连通性或厂商授权范围。
+
+### 平滑升级 Host
+
+适用于已启用正式账号、支持 `worker-v1` 的 macOS LaunchAgent。**首次启用需安排一次受控重启**：暂停各设备的新调用，等在途生成结束，确认 `/v1/usage` 返回 `unsaved: false`，按[回退说明](#撤销与回退)备份账本、程序和设置。配套更新 `turngate`、`bin/turngate-host` 和 `settings.json` 中的校验值后重启。Relay 的字节计数长时间不变，仍可能有请求在等厂商返回。旧 Host 没有升级回执，CLI 会在发送信号前停止。
+
+后续更新请求处理程序时，在 Host 上从可信源码构建并执行：
+
+```sh
+make host
+./bin/turngate upgrade ./bin/turngate-host
+```
+
+1. CLI 校验已安装程序、启动器、LaunchAgent PID 和本机升级能力。安装目录及 `bin/` 权限须为 `0700`。候选程序将有权访问厂商凭据，只使用已核实来源的构建。升级期间不能同时修改账号。
+2. Host 验证候选程序并预热目录。`turngate logs -f` 中的 `host upgrade draining` 表示正在等在途请求结束；此时仍接收新请求。最多等 16 分钟，超时保留原服务。只有最后核对账号和账本时短暂排队。`host upgrade rejected` 表示未接管，先检查目录可用性、`unsaved`、文件权限和候选版本。
+3. `host upgrade applied` 表示新进程开始处理请求。等 CLI 核对接管程序的 SHA-256、更新安装文件和校验值并打印备份目录。核对设备的模型列表和用量；`/health` 和本机配置回执都不能确认动态模型可用。若 CLI 报告已切换但安装未完成，先核对备份中的 `turngate-host`、`settings.json` 与正式文件，再安排重启。
+
+回退兼容版本时，把命令的参数换成上一步打印的 `upgrade.*/turngate-host` 的完整路径。保留当前账本和设备授权。监听、TLS、Relay 注册和进程管理仍由原入口进程负责；更新这些部分、证书、启动环境或回退到不支持交接的版本，均需受控重启。Relay 无需升级，设备无需重新配对。
 
 ### 托管模型目录
 
 - GPT 使用当前计费方式对应的目录。Codex 只发布可见的基础模型和已知的常规输入上限；OpenAI API 从该账号的模型列表中筛选适用 Responses 的文本模型。登录时保存的 GPT 模型用作初始目录。Connector 根据 OpenCode 模板另列 [Fast 和 Ultrafast](../connector/README.md#模型族与推理档位)，无需在 Host 填写带速度后缀的 ID。
 - 国内智谱 [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/faq.md) 从套餐入口 `/api/coding/paas/v4/models` 读取目录。若该入口不可用且尚无成功记录，暂用 `glm-5.4`、`glm-5.3`、`glm-5.3-flash`。DeepSeek 按量 API 从[模型列表](https://api-docs.deepseek.com/api/list-models/)读取，以 `deepseek-flash` 作为初始模型。
 - Host 收到模型发现请求时并行查询动态目录，最多等待 5 秒，结果复用 30 秒。账号切换后可立即刷新。某家查询失败时沿用该账号最近的目录，首次读取失败时使用初始模型。若厂商明确返回空列表，撤下该厂商的模型。自行部署的 `*_MODELS` 仍是白名单。
+- 设备用缓存的模型发起首个请求时，若托管 Host 尚无这条路由，会先查询已配置且协议匹配的厂商目录。目标厂商目录暂不可用且找不到路由时返回 503；目录确认无此模型时返回 404。两种情况都不向厂商提交模型请求，也不计入调用。
 
 ### GPT 登录
 
@@ -111,7 +129,7 @@ systemd-analyze --generators=no --man=no verify ./turngate-relay.service
 
 钥匙串服务名使用 LaunchAgent 的 `label`。启用远端连接时，`registration` 存放独立的 Relay 注册凭据。`providers-pending` 用于暂存，`providers-v2` 用于正式配置。启动器只在正式配置存在时向 Host 传入 `GATEWAY_KEYCHAIN_SERVICE=<label>`，由 Host 读取正式账号；此时不再混用环境中的厂商凭据。不要把凭据写入 `settings.json` 或 LaunchAgent plist。
 
-启动器要用 `exec`（Python 中用 `os.execve` 等）将自身替换为 `turngate-host`，让 Host 直接接收 `SIGUSR2`。CLI 通过本机配置回执比对 Host 与 LaunchAgent 的进程号。两者不一致时停止切换，保留原服务和待启用配置，避免误停启动器。
+启动器要用 `exec`（Python 中用 `os.execve` 等）将自身替换为 `turngate-host`，让 Host 直接接收账号热加载和升级信号。CLI 通过本机配置回执比对 Host 与 LaunchAgent 的进程号。两者不一致时停止切换，保留原服务和待启用配置，避免误停启动器。
 
 Codex Legacy 凭据存放在单独的钥匙串项目中。若编码后的写入命令超过 macOS `security -i` 的 4095 字节限制，只保存续期令牌和账户 ID，Host 下次使用时重新获取访问令牌。若仍然超限，CLI 会报告保存失败。
 
@@ -192,7 +210,7 @@ turngate usage --tier fast --last 24h --by model
 
 - 目录模式：核对 `keys list` 输出后运行 `./bin/turngate-host keys revoke <ID>`。下一次请求立即失效，复用的连接也会重新鉴权。已发给厂商的请求可以继续结束。无须重启，可吊销最后一把密钥。恢复备份时避免还原已吊销的记录。
 - 静态模式：在 Host 私有环境中通过英文逗号分隔 `GATEWAY_KEYS`，每台设备一把。移除对应值后重启 Host。撤销最后一把时停止 Host 或改用空的设备目录。仅卸载客户端不会撤销密钥。
-- 更新证书或程序：暂停新调用，等在途请求结束并确认 `unsaved:false`，再备份账本并保留旧版程序和配置。已发出的请求不会自动重放。
+- 受控重启：更新证书、入口程序或首次启用[平滑升级](#平滑升级-host)时，暂停新调用，等在途请求结束并确认 `unsaved:false`，再备份账本并保留旧版程序和配置。已发出的请求不会自动重放。
 - 升级计量：在 Host 配套更新 `turngate-host`、`turngate` 和安装校验值，受控重启 Host。Relay 无需更新。设备端无需清缓存或重新配对。旧版的日期和厂商总数保留；历史中缺失的 Token 无法补算。Connector v0.2.3 会隐藏计量不完整那天的 Token。要显示已计量部分并自动刷新，需同时更新插件。
 - 备份与回退：保持 `USAGE_FILE` 路径不变，将 `usage.json` 和相邻的 `usage.json.d/` 一起备份、一起恢复。目录权限 `0700`，文件 `0600`。目录中的 `YYYY-MM-DD.json` 保存分钟汇总，`codex.json` 保存最近一次成功的额度快照。旧版 Host 可以继续读写原日账本，回退时保留明细目录。重新升级后，缺少明细的历史差额列入 `unattributed`；无法匹配时间或分项筛选时排除并提示。
 - 退回同机：清空 Host 的 `RELAY_HOST` 并受控重启；同机设备填写 `local` 和同机密钥。远端设备应停用扩展。停用新 Relay 单元，并仅撤销为它新增的端口和 DNS 记录。保留原有服务、管理连接和账本。

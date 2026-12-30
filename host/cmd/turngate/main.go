@@ -92,7 +92,7 @@ func command(i installation) *cobra.Command {
 	}
 	logs.Flags().IntVarP(&lines, "lines", "n", 30, "显示最近的行数")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "持续显示新日志")
-	root.AddCommand(devicesCommand(i), authCommand(i), usage, logs)
+	root.AddCommand(devicesCommand(i), authCommand(i), upgradeCommand(i), usage, logs)
 	return root
 }
 

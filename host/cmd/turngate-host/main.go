@@ -13,7 +13,7 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 {
+	if len(os.Args) > 1 && !(len(os.Args) == 2 && server.IsWorker()) {
 		var err error
 		switch {
 		case os.Args[1] == "keys":
@@ -28,7 +28,11 @@ func main() {
 		}
 		return
 	}
-	if err := diagnostics.UseDirectory(os.Getenv("GATEWAY_LOG_DIR")); err != nil {
+	if server.IsWorker() {
+		// Do not pass either private channel to a Keychain subprocess.
+		syscall.CloseOnExec(3)
+		syscall.CloseOnExec(4)
+	} else if err := diagnostics.UseDirectory(os.Getenv("GATEWAY_LOG_DIR")); err != nil {
 		log.Fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -37,11 +41,7 @@ func main() {
 	if err != nil {
 		diagnostics.Log.Fatal(err)
 	}
-	flush := h.StartDiagnostics()
-	stopReload := h.WatchAccounts()
 	err = server.Run(ctx, os.Getenv, h)
-	stopReload()
-	flush()
 	if err != nil {
 		diagnostics.Log.Fatal(err)
 	}

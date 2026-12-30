@@ -166,7 +166,7 @@ func loopback(addr string) bool {
 	return err == nil && net.ParseIP(host).IsLoopback()
 }
 
-func Run(ctx context.Context, env func(string) string, h http.Handler) error {
+func serve(ctx context.Context, env func(string) string, h http.Handler) error {
 	tunnel, err := loadLink(env)
 	if err != nil {
 		return err

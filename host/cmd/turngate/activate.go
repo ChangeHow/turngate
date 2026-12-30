@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,26 @@ import (
 	"github.com/ChangeHow/turngate/host/internal/accounts"
 	"github.com/ChangeHow/turngate/host/internal/devicekey"
 )
+
+func (i installation) requireAgent() error {
+	if runtime.GOOS != "darwin" || !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*turngate[a-zA-Z0-9.-]*$`).MatchString(i.Label) ||
+		i.Port < 1 || i.Port > 65535 {
+		return errors.New("需要本机已安装的 Turngate macOS LaunchAgent")
+	}
+	return nil
+}
+
+func (i installation) lockSettings() (*os.File, error) {
+	lock, err := os.Open(filepath.Join(i.dir, "settings.json"))
+	if err != nil {
+		return nil, errors.New("无法读取 Host 设置")
+	}
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		lock.Close()
+		return nil, errors.New("已有另一个终端在管理账号或升级 Host")
+	}
+	return lock, nil
+}
 
 func (i installation) verifyFiles() error {
 	for _, required := range []string{"bin/turngate-host", "bin/start.py"} {
@@ -61,28 +82,32 @@ func (i installation) pid() int {
 	return 0
 }
 
-func (i installation) readLocal(path, token string, dst any) bool {
+func (i installation) readLocal(path, token string, dst any) http.Header {
 	client := http.Client{
 		Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(i.Port)+path, nil)
 	if err != nil {
-		return false
+		return nil
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := client.Do(req)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer res.Body.Close()
-	return res.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(dst) == nil
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(dst) != nil {
+		return nil
+	}
+	return res.Header
 }
 
 type receipt struct {
 	Revision *string
 	Reloads  uint64
 	PID      int
+	Upgrade  string `json:"-"`
 	Data     []struct{ ID string }
 }
 
@@ -90,9 +115,11 @@ type receipt struct {
 // model IDs. This is a local, authenticated read, never a reload endpoint.
 func (i installation) receipt(token string) receipt {
 	var r receipt
-	if !i.readLocal("/v1/models?configured=1", token, &r) {
+	headers := i.readLocal("/v1/models?configured=1", token, &r)
+	if headers == nil {
 		return receipt{}
 	}
+	r.Upgrade = headers.Get("Turngate-Upgrade")
 	return r
 }
 
@@ -162,6 +189,25 @@ func (i installation) hotApply(token string, pid int, old, next accounts.Profile
 	return errors.New("热加载失败，已保留原服务。新账号仍在待启用配置中")
 }
 
+func (i installation) verification() (string, func(*error), error) {
+	// Finish the switch or restore the previous profile even if the SSH
+	// terminal goes away. Never leave a permanent maintenance credential.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+	dir := devicekey.Dir(filepath.Join(i.dir, "devices"))
+	token, id, err := dir.Pair("Local Host verification", true)
+	if err != nil {
+		signal.Stop(sig)
+		return "", nil, err
+	}
+	return token, func(err *error) {
+		defer signal.Stop(sig)
+		if dir.Revoke(id) != nil {
+			*err = errors.Join(*err, fmt.Errorf("请手动吊销临时检查记录 %s", id))
+		}
+	}, nil
+}
+
 func (i installation) activate(old, next accounts.Profile) (err error) {
 	if err := i.verifyFiles(); err != nil {
 		return err
@@ -170,21 +216,11 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 	if initial == 0 {
 		return errors.New("Host LaunchAgent 未运行，账号仍暂存于钥匙串")
 	}
-	// Finish the switch or restore the previous profile even if the SSH
-	// terminal goes away. Never leave a permanent maintenance credential.
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
-	defer signal.Stop(sig)
-	dir := devicekey.Dir(filepath.Join(i.dir, "devices"))
-	token, id, err := dir.Pair("Local account verification", true)
+	token, finish, err := i.verification()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if dir.Revoke(id) != nil {
-			err = errors.Join(err, fmt.Errorf("请手动吊销临时检查记录 %s", id))
-		}
-	}()
+	defer finish(&err)
 	var revision [16]byte
 	rand.Read(revision[:])
 	next.Revision = hex.EncodeToString(revision[:])
@@ -202,7 +238,7 @@ func (i installation) activate(old, next accounts.Profile) (err error) {
 	socket, statErr := os.Lstat(filepath.Join(i.dir, "session.sock"))
 	waiting := statErr == nil && socket.Mode()&os.ModeSocket != 0
 	var usage struct{ Unsaved *bool }
-	if !waiting && (!i.readLocal("/v1/usage", token, &usage) || usage.Unsaved == nil || *usage.Unsaved) {
+	if !waiting && (i.readLocal("/v1/usage", token, &usage) == nil || usage.Unsaved == nil || *usage.Unsaved) {
 		return errors.New("无法确认用量已落盘，保留原服务。请检查 turngate logs")
 	}
 	if err := accounts.Write(i.Label, accounts.Active, next); err != nil {

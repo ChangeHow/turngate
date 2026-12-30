@@ -122,7 +122,9 @@ func TestLegacyRotationAndStaging(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	source.Wait()
+	if err := source.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	conflict := pending
 	conflict.DeepSeek = "renewed-refresh"
 	if source.Rebind(conflict) == nil || source.Rebind(pending) != nil {
@@ -192,6 +194,11 @@ func TestRetireLegacyDuringRefresh(t *testing.T) {
 	if !errors.Is(<-waiter, context.Canceled) {
 		t.Fatal("the cancelled caller stayed attached to the rotation")
 	}
+	pause, resume := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer resume()
+	if !errors.Is(source.Wait(pause), context.DeadlineExceeded) {
+		t.Fatal("a stalled rotation allowed handoff or blocked the old Host")
+	}
 	done := make(chan error, 1)
 	go func() { done <- source.Retire() }()
 	close(release)
@@ -204,7 +211,9 @@ func TestRetireLegacyDuringRefresh(t *testing.T) {
 	if p.DiscardUnused(service) != nil {
 		t.Fatal("failed to delete the superseded grant")
 	}
-	source.Wait()
+	if err := source.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if access, err := source.Token(t.Context()); access != "" || err == nil || source.Rebind(p) == nil {
 		t.Fatal("a late request reused the superseded grant")
 	}
@@ -238,11 +247,17 @@ func TestRetireLegacyWithUnsavedRotation(t *testing.T) {
 	if source.Retire() == nil {
 		t.Fatal("retired an unsaved grant")
 	}
+	if source.Wait(t.Context()) == nil {
+		t.Fatal("allowed a successor to start with an unsaved grant")
+	}
 	keyring.MockInit()
-	if access, err := source.Token(t.Context()); access != "replacement-access" || err != nil || rotations.Load() != 1 {
-		t.Fatal("switching accounts lost an unsaved rotation needed for rollback")
+	if source.Wait(t.Context()) != nil {
+		t.Fatal("did not finish the pending write before handoff")
 	}
 	if saved, err := p.readLegacy(service); err != nil || saved.Refresh != "replacement-refresh" {
 		t.Fatal("did not persist the rotated token after recovery")
+	}
+	if access, err := source.Token(t.Context()); access != "replacement-access" || err != nil || rotations.Load() != 1 {
+		t.Fatal("switching accounts lost an unsaved rotation needed for rollback")
 	}
 }

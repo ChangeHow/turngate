@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -31,10 +31,10 @@ export async function eventually(check, label, timeout = 5000) {
 // Only recognize startup events and numeric counters. Never print child logs
 // or pass the user's real environment, credentials or proxy settings to Go.
 function run(dir, command, args, env) {
-  const proc = spawn(join(bin, command), args, {
+  const proc = spawn(resolve(bin, command), args, {
     cwd: dir, env: { ...env, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const state = { connected: 0, firstHTTP: 0, measuredFallback: 0 };
+  const state = { connected: 0, firstHTTP: 0, measuredFallback: 0, upgrades: [] };
   // The final diagnostic window is flushed during shutdown. Wait for stdio too.
   const exited = once(proc, 'close').then(([code]) => { state.exited = true; return code; });
   for (const stream of [proc.stdout, proc.stderr]) {
@@ -47,6 +47,10 @@ function run(dir, command, args, env) {
       const up = line.match(new RegExp(`fixture upstream on (${addr})$`));
       if (up) state.up = `http://${up[1]}`;
       if (line.endsWith('relay connected')) state.connected++;
+      const upgrade = line.match(/host upgrade (draining|applied|rejected)\b/);
+      if (upgrade) state.upgrades.push(upgrade[1]);
+      const worker = line.match(/host upgrade applied worker_pid=(\d+)$/);
+      if (worker) state.worker = Number(worker[1]);
       const first = line.match(/event=relay_first_http vendor=- status=0 count=(\d+) /);
       if (first) state.firstHTTP += Number(first[1]);
       const fallback = line.match(/event=completed vendor=gpt status=200 .* via=relay provider=codex .* format=sse_fallback stage=terminal .* measured=(\d+) /);
@@ -56,6 +60,15 @@ function run(dir, command, args, env) {
   }
   return {
     state,
+    upgrade() {
+      const start = state.upgrades.length;
+      proc.kill('SIGUSR1');
+      return async (stage) => eventually(() => {
+        const events = state.upgrades.slice(start);
+        if (events.includes(stage)) return true;
+        if (state.exited || events.includes('rejected')) throw Error(`Host exited or rejected upgrade before ${stage}`);
+      }, `Host upgrade ${stage}`, 10000);
+    },
     reloadAccounts() { proc.kill('SIGUSR2'); },
     async metrics() {
       state.metrics = undefined;
@@ -74,7 +87,7 @@ function run(dir, command, args, env) {
   };
 }
 
-export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false, history } = {}) {
+export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false, history, upgrade = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'turngate-'));
   let host, relay, transport, control, data;
   const close = async () => {
@@ -112,8 +125,15 @@ export async function cluster({ production = false, via = address => address, mo
         ({ control, data } = relay.state);
       }
     };
+    const command = production ? 'turngate-host' : 'fixture-host';
+    const installed = join(dir, 'bin', 'turngate-host');
+    if (upgrade) {
+      await mkdir(join(dir, 'bin'), { mode: 0o700 });
+      await copyFile(join(bin, command), installed);
+      await chmod(installed, 0o700);
+    }
     const startHost = async (keys = [key]) => {
-      host = run(dir, production ? 'turngate-host' : 'fixture-host',
+      host = run(dir, upgrade ? installed : command,
         production ? [] : ['-test.run=^TestFixtureHost$', '-test.timeout=0'], {
           ...common, RELAY_HOST: controlEndpoint, RELAY_CA: outer.ca, RELAY_SERVER_NAME: 'relay.test',
           ...(paired ? { GATEWAY_KEY_DIR: devices } : { GATEWAY_KEYS: keys.join(',') }),
@@ -134,11 +154,22 @@ export async function cluster({ production = false, via = address => address, mo
       : { relayAddress: dataEndpoint, gatewayServerName: 'gateway.test', gatewayCA: gateway.ca };
     transport = await openTransport(options, key);
     return {
-      dir, key, ledger, options, manage, report, relayCA: outer.ca, baseURL: transport.baseURL,
+      dir, installed, key, ledger, options, manage, report, relayCA: outer.ca, baseURL: transport.baseURL,
       get local() { return host.state.host; },
       get upstream() { return host.state.up; },
+      get workerPID() { return host.state.worker; },
+      get stopped() { return host.state.exited; },
       metrics: () => relay.metrics(),
       reloadAccounts: () => host.reloadAccounts(),
+      async upgrade({ invalid = false } = {}) {
+        if (!upgrade) throw Error('Host upgrade requires a private installation');
+        const path = installed + '.staging';
+        if (invalid) await writeFile(path, '#!/bin/sh\nexit 1\n', { flag: 'wx' });
+        else await copyFile(join(bin, command), path);
+        await chmod(path, 0o700);
+        await rename(path, installed + '.next');
+        return host.upgrade();
+      },
       async pauseRelay() {
         const before = host.state.connected;
         await relay.stop();

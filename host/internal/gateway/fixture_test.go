@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +11,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,9 +43,21 @@ func (g fixtureGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.gateway.ServeHTTP(w, r)
 }
 
+func (g fixtureGateway) Adopt(data json.RawMessage) error {
+	if os.Getenv("TURNGATE_MANAGED") == "upgrade" {
+		res, err := g.client.Post("http://fixture/adopting", "", nil)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+	}
+	return g.gateway.Adopt(data)
+}
+
 func (v localVendor) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.URL.Scheme, r.URL.Host = "http", v.addr
+	r.Header.Set("X-Fixture-Pid", strconv.Itoa(os.Getpid()))
 	return http.DefaultTransport.RoundTrip(r)
 }
 
@@ -61,7 +76,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","model":"fixture-gp
 
 // A raw contract client can pause the stream until it sees the first argument
 // fragment. OpenCode instead executes the read and sends back the tool result.
-func fixtureTool(w http.ResponseWriter, r *http.Request, release <-chan struct{}) {
+func fixtureTool(w http.ResponseWriter, r *http.Request, release <-chan struct{}, paused *atomic.Bool) {
 	first := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}` + "\n\n"
 	last := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"turngate-fixture.txt\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
 		`data: {"choices":[],"usage":{"prompt_tokens":19,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":12}}}` + "\n\ndata: [DONE]\n\n"
@@ -94,6 +109,8 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 	io.WriteString(w, first)
 	w.(http.Flusher).Flush()
 	if release != nil {
+		paused.Store(true)
+		defer paused.Store(false)
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -101,6 +118,29 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 		}
 	}
 	io.WriteString(w, last)
+}
+
+var reminderUTC = regexp.MustCompile(`(?:The task deadline is |It is )(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC)`)
+
+func persistentSession(data []byte) bool {
+	if !bytes.Contains(data, []byte("persistent_mode")) || !bytes.Contains(data, []byte("current_time_reminder")) {
+		return false
+	}
+	var now, deadline time.Time
+	for _, m := range reminderUTC.FindAllSubmatch(data, -1) {
+		at, err := time.Parse("2006-01-02 15:04:05 MST", string(m[1]))
+		if err != nil {
+			return false
+		}
+		if bytes.HasPrefix(m[0], []byte("It is ")) {
+			now = at
+		} else {
+			deadline = at
+		}
+	}
+	// The deadline is set at session start, before the per-turn clock sample.
+	left := deadline.Sub(now)
+	return left <= 24*time.Hour && left > 24*time.Hour-time.Minute && time.Since(now).Abs() < time.Minute
 }
 
 // Count a variant only when the synthetic vendor receives its native controls.
@@ -121,7 +161,7 @@ func fixtureVariant(data []byte) string {
 		return ""
 	}
 	key := body.Model + "/"
-	if body.Model == "gpt-5.4" || body.Model == "gpt-5.6-luna" || body.Model == "gpt-6.2-astra" {
+	if body.Model == "gpt-5.4" || body.Model == "gpt-5.6-luna" || body.Model == "gpt-6.2-astra" || body.Model == "gpt-6.3-astra" {
 		if body.Store == nil || *body.Store || body.Thinking != nil || body.Effort != nil ||
 			body.Reasoning == nil || body.Reasoning.Summary != "auto" || !slices.Contains(body.Include, "reasoning.encrypted_content") {
 			return ""
@@ -131,6 +171,12 @@ func fixtureVariant(data []byte) string {
 				return ""
 			}
 			key += body.Tier + "/"
+		}
+		if body.Model == "gpt-6.3-astra" {
+			if body.Reasoning.Effort != "disabled" || !persistentSession(data) {
+				return ""
+			}
+			return key + "persistent"
 		}
 		return key + body.Reasoning.Effort
 	}
@@ -165,11 +211,14 @@ func TestFixtureHost(t *testing.T) {
 	ctx, cancel := signal.NotifyContext(t.Context(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	var requests, cancellations, rateLimited, zstdPosts atomic.Int64
+	var vendorPID, catalogs atomic.Int64
+	var activating atomic.Bool
+	activate := make(chan struct{})
 	var thinkingMu sync.Mutex
 	thinking := make(map[string]int)
 	webThinking := os.Getenv("GLM_MODELS") == "glm-5.4" && os.Getenv("DEEPSEEK_MODELS") == "deepseek-flash"
 	var rejectNext atomic.Bool
-	var readNext, expectResult atomic.Bool
+	var readNext, pauseRead, paused, expectResult atomic.Bool
 	release := make(chan struct{}, 1)
 	managed := os.Getenv("TURNGATE_MANAGED")
 	profile := accounts.Profile{
@@ -181,18 +230,50 @@ func TestFixtureHost(t *testing.T) {
 		defer keyring.MockRestore()
 		initial := profile
 		if managed == "reload" {
-			initial = accounts.Profile{DeepSeek: profile.DeepSeek}
+			if os.Getenv("TURNGATE_FIXTURE_STAGED") == "1" {
+				initial.Revision = strings.Repeat("b", 32)
+			} else {
+				initial = accounts.Profile{DeepSeek: profile.DeepSeek}
+			}
 		}
 		if err := accounts.Write("fixture", accounts.Active, initial); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if server.IsWorker() {
+		runFixture(t, ctx, os.Getenv("TURNGATE_FIXTURE_VENDOR"), &zstdPosts)
+		return
+	}
 	stream := strings.Repeat(chunk, 63) + final
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if managed == "upgrade" && r.Method == "POST" {
+			switch r.URL.Path {
+			case "/adopting":
+				activating.Store(true)
+				defer activating.Store(false)
+				select {
+				case <-activate:
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+				w.WriteHeader(204)
+				return
+			case "/activate":
+				select {
+				case activate <- struct{}{}:
+					w.WriteHeader(204)
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+				return
+			}
+		}
 		if managed == "reload" && r.Method == "POST" && r.URL.Path == "/stage-providers" {
 			next := profile
 			next.Revision = strings.Repeat("b", 32)
-			if accounts.Write("fixture", accounts.Active, next) != nil {
+			// The mock Keychain is process-local. Tell future test workers
+			// which of the two fixed fixtures to initialize.
+			if accounts.Write("fixture", accounts.Active, next) != nil || os.Setenv("TURNGATE_FIXTURE_STAGED", "1") != nil {
 				w.WriteHeader(500)
 				return
 			}
@@ -205,6 +286,7 @@ func TestFixtureHost(t *testing.T) {
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/read-next" {
+			pauseRead.Store(r.URL.Query().Get("pause") == "1")
 			readNext.Store(true)
 			w.WriteHeader(204)
 			return
@@ -221,8 +303,8 @@ func TestFixtureHost(t *testing.T) {
 		if r.Method == "GET" {
 			switch r.URL.Path {
 			case "/stats":
-				fmt.Fprintf(w, `{"requests":%d,"cancellations":%d,"rateLimited":%d,"zstdPosts":%d}`,
-					requests.Load(), cancellations.Load(), rateLimited.Load(), zstdPosts.Load())
+				fmt.Fprintf(w, `{"requests":%d,"cancellations":%d,"rateLimited":%d,"zstdPosts":%d,"activating":%t,"vendorPID":%d,"catalogs":%d,"paused":%t}`,
+					requests.Load(), cancellations.Load(), rateLimited.Load(), zstdPosts.Load(), activating.Load(), vendorPID.Load(), catalogs.Load(), paused.Load())
 			case "/thinking-stats":
 				if !webThinking {
 					w.WriteHeader(404)
@@ -238,6 +320,7 @@ func TestFixtureHost(t *testing.T) {
 					io.WriteString(w, `{"plan_type":"promax","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}}}`)
 				}
 			case "/backend-api/codex/models":
+				catalogs.Add(1)
 				// The upstream lists base routes. Speed choices only exist in OpenCode.
 				io.WriteString(w, `{"models":[
 					{"slug":"gpt-6.3-astra","visibility":"list","context_window":272000},
@@ -264,6 +347,8 @@ func TestFixtureHost(t *testing.T) {
 			return
 		}
 		requests.Add(1)
+		pid, _ := strconv.Atoi(r.Header.Get("X-Fixture-Pid"))
+		vendorPID.Store(int64(pid))
 		credential := "fixture-vendor-only"
 		if managed != "" {
 			switch r.URL.Path {
@@ -338,10 +423,12 @@ func TestFixtureHost(t *testing.T) {
 					return
 				}
 				expectResult.Store(true)
-				fixtureTool(w, r, nil)
-			} else {
-				fixtureTool(w, r, release)
+				if !pauseRead.Swap(false) {
+					fixtureTool(w, r, nil, nil)
+					return
+				}
 			}
+			fixtureTool(w, r, release, &paused)
 			return
 		}
 		if expectResult.Swap(false) {
@@ -397,6 +484,11 @@ func TestFixtureHost(t *testing.T) {
 	}))
 	defer up.Close()
 	fmt.Println("fixture upstream on", up.Listener.Addr())
+	t.Setenv("TURNGATE_FIXTURE_VENDOR", up.Listener.Addr().String())
+	runFixture(t, ctx, up.Listener.Addr().String(), &zstdPosts)
+}
+
+func runFixture(t *testing.T, ctx context.Context, vendor string, zstdPosts *atomic.Int64) {
 	settings := map[string]string{
 		"CODEX_ACCESS_TOKEN": "fixture-vendor-only", "GLM_API_KEY": "fixture-vendor-only", "DEEPSEEK_API_KEY": "fixture-vendor-only",
 		"GPT_MODELS":      cmp.Or(os.Getenv("GPT_MODELS"), "fixture-gpt"),
@@ -406,17 +498,15 @@ func TestFixtureHost(t *testing.T) {
 		"USAGE_FILE": os.Getenv("USAGE_FILE"), "RELAY_KEY": os.Getenv("RELAY_KEY"),
 	}
 	env := func(key string) string { return settings[key] }
-	if managed != "" {
+	if os.Getenv("TURNGATE_MANAGED") != "" {
 		settings["GATEWAY_KEYCHAIN_SERVICE"] = "fixture"
 	}
 	g, err := New(env)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.client.Transport = localVendor{up.Listener.Addr().String()}
-	defer g.StartDiagnostics()()
-	defer g.WatchAccounts()()
-	if err := server.Run(ctx, os.Getenv, fixtureGateway{g, &zstdPosts}); err != nil {
+	g.client.Transport = localVendor{vendor}
+	if err := server.Run(ctx, os.Getenv, fixtureGateway{g, zstdPosts}); err != nil {
 		t.Fatal(err)
 	}
 }
