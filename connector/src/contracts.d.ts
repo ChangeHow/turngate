@@ -98,6 +98,21 @@ export interface ModelVariant {
   body?: UnknownObject;
 }
 
+export interface ModelRef {
+  providerID: string;
+  id: string;
+  variant?: string;
+}
+
+export interface ToolCall {
+  tool: string;
+  sessionID: string;
+  messageID: string;
+  input: unknown;
+}
+
+type SessionEnd = 'session.execution.succeeded' | 'session.execution.failed' | 'session.execution.interrupted' | 'session.deleted';
+
 export interface Model {
   id: string;
   modelID: string;
@@ -144,10 +159,10 @@ export interface ProviderEditor {
 // The narrow V2 surface this plugin consumes. Runtime contracts are also checked against the host SDK.
 export interface PluginContext {
   app: { version: string };
+  agent: { get(input: { agentID: string }): Promise<{ data: { model?: ModelRef } }> };
   tool: {
-    hook?(name: 'execute.after', callback: (event: {
-      tool: string; sessionID: string; status: string; input: unknown;
-    }) => void): Promise<Registration | void>;
+    hook?(name: 'execute.before', callback: (event: ToolCall) => Promise<void>): Promise<Registration | void>;
+    hook?(name: 'execute.after', callback: (event: ToolCall & { status: string }) => void): Promise<Registration | void>;
     transform(callback: (editor: { add(definition: {
       name: string;
       description: string;
@@ -169,10 +184,15 @@ export interface PluginContext {
   };
   model: { list(): Promise<{ data: readonly Model[] }> };
   event: {
-    subscribe(options: { types: ['model.updated']; signal: AbortSignal }): AsyncIterable<unknown>;
+    subscribe(options: { types: ('model.updated' | SessionEnd)[]; signal: AbortSignal }):
+      AsyncIterable<{ type: 'model.updated' } | { type: SessionEnd; data: { sessionID: string } }>;
   };
   session: {
-    hook(name: 'context', callback: (event: { system: { type: 'text'; text: string }[] }) => void): Promise<Registration | void>;
+    get(input: { sessionID: string }): Promise<{ model?: ModelRef; agent?: string }>;
+    context(input: { sessionID: string }): Promise<readonly { id: string; type: string; model?: ModelRef }[]>;
+    hook(name: 'context', callback: (event: {
+      sessionID: string; model: ModelRef; system: { type: 'text'; text: string }[];
+    }) => void): Promise<Registration | void>;
     hook(name: 'retry', callback: (event: { decision: { retry: false } | { retry: true; delay: number } }) => void,
       options: { providerID: string }): Promise<Registration | void>;
   };

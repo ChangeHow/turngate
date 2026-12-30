@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.10` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.11` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.10
+https://github.com/ChangeHow/turngate.git#v0.2.11
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -47,6 +47,17 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 - `turngate_refresh_models` 刷新当前工作区的模型列表。若使用缓存，请留意 `warning`。
 - `turngate_get_usage` 返回 Host 当日汇总、未落盘标记和各厂商额度。`today: null` 表示暂时无法读取。
 
+## 子代理和新会话
+
+从 `v0.2.11` 起，插件在使用 Turngate 模型的会话中注入选模提示。调用 `subagent`、OpenCode 的 `opencode.session.create` 或 OpenChamber 的 `session.create` 时，插件在新会话初始化前设置它的模型。Lead、`ownWork` 和后续嵌套创建都按同一规则处理，原有的模型审批和嵌套深度限制仍然生效。
+
+- 指定模型时，插件保留模型 ID、速度和推理档位，换用 `turngate/` 前缀。例如 `openai/gpt-6.1-terra-fast#high` 映射为 `turngate/gpt-6.1-terra-fast#high`。指定的模型或档位不可用时，由创建工具报错。
+- 只指定 Agent 时，插件读取它当前生效的 OpenCode 配置，匹配 Turngate 目录中的同名聊天模型，保留可用的档位。未指定 Agent、Agent 未绑定模型或找不到对应模型时，继承当前会话的模型。子代理不会自动继承父会话的 Persistent 模式。
+
+用同一个 Agent 续用已有子代理时，省略 `model` 会保留该子代理原来的选择。插件不改写 `opencode.json` 或工作区共享的 Agent 配置，同目录的非 Turngate 会话沿用原有选模规则。
+
+独立 OpenCode 2.6.7 已验证两层子代理和两层独立会话。2.5.1 未提供 `opencode.session.create`，内置 `general` 也默认禁止继续创建子代理。插件保留这些限制。
+
 # 侧栏
 
 桌面端可在会话列表上方选择 **Pages → Turngate** 全屏打开侧栏页面。从 Connector `v0.2.7` 起，手机端也支持侧栏和 Pages。在会话列表的「更多」菜单中选择 **Turngate** 即可全屏打开。两个入口共用模型偏好和用量数据。
@@ -58,7 +69,9 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 - **Agent 活动**：展示最近七天成功加载的 Skills，点名称查看覆盖的会话数。仅统计当前工作区插件本次运行期间的工具事件，重启会清空；上周记录不完整时不显示环比。
 - **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。侧栏和原生 Usage 均隐藏 GLM MCP。DeepSeek 显示厂商返回的账户余额和币种。
 - **今日统计**：显示调用次数、已计量的 Token 总数及输入输出、缓存读取和已计量调用。缓存命中率按所有设备已记录的缓存读取 Token 除以已计量输入 Token 计算，缓存已包含在输入中。厂商可能省略缓存字段，比例可能偏低；没有输入或没有记录到命中时显示「—」。未计量调用不会补算，Host 有未落盘计数时显示提示。
-- **可用模型**：列表用 K、M、B 缩写上下文和输出上限，例如 `1,048,576` 显示为 `1.049M`。点铅笔可查看精确值、修改显示名称或收紧上下文上限。上限须在原模型的输出上限和上下文上限之间。恢复默认会清除名称和上下文覆盖；眼睛按钮单独控制选择器可见性。设置只影响本设备上的工作区，原始模型 ID、品牌、路由和历史统计保持不变。
+- **可用模型**：点击厂商标题可折叠或展开该组。重新打开侧栏或全屏页面时，各组保留上次的状态。支持设备存储的 OpenChamber 会在本机记住状态，旧版按实例保存。折叠不影响模型在选择器中的可见性。
+  - 列表用 K、M、B 缩写上下文和输出上限，例如 `1,048,576` 显示为 `1.049M`。点铅笔可查看精确值、修改显示名称或收紧上下文上限。上限须在原模型的输出上限和上下文上限之间。
+  - 恢复默认会清除名称和上下文覆盖；眼睛按钮单独控制选择器可见性。模型设置只影响本设备上的工作区，原始模型 ID、品牌、路由和历史统计保持不变。
 
 ## 导出日志
 
@@ -129,7 +142,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.10 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.11 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

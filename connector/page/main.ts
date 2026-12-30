@@ -3,6 +3,7 @@ import { applyHostReady } from '@openchamber/sdk/ui';
 import { setupSummary, setTheme } from './summary.js';
 import { reports } from './reports.js';
 import { prependBrand } from './brand.js';
+import { modelFolds } from './model-folds.js';
 import type { DisplayModel, PagePath, PageResponses, UnknownObject, Vendor } from '../src/contracts.js';
 
 declare const __ICONS__: Record<'ChevronDown' | 'Download' | 'Eye' | 'EyeOff' | 'Pencil' | 'RefreshCw', string>;
@@ -66,6 +67,7 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
   if (path !== '/status') $('message').textContent = '';
   try {
     const { error, warning, connected, models, retrying } = await request(path, body);
+    if (!error && models.length) await folds.ready;
     if (retrying) followRecovery();
     else statusDelay = 1000;
     $('message').textContent = error || warning || '';
@@ -97,12 +99,13 @@ function icon(name: keyof typeof __ICONS__, title: string, click?: () => void) {
   return button;
 }
 
-const folded = new Set<Vendor>();
 const titles = { gpt: 'OpenAI', glm: '智谱 GLM', deepseek: 'DeepSeek' };
+const vendors = Object.keys(titles) as Vendor[];
+let folds: ReturnType<typeof modelFolds>;
 
 function groups(models: DisplayModel[]) {
   const sections = [];
-  for (const vendor of Object.keys(titles) as Vendor[]) {
+  for (const vendor of vendors) {
     const entries = models.filter(m => m.vendor === vendor);
     if (!entries.length) continue;
     const section = node('section', null, 'provider');
@@ -115,17 +118,7 @@ function groups(models: DisplayModel[]) {
     toggle.append(node('small', `${entries.filter(m => !m.hidden).length} / ${entries.length}`), arrow);
     const list = node('div', null, 'provider-models');
     list.id = `models-${vendor}`;
-    toggle.setAttribute('aria-controls', list.id);
-    const sync = () => {
-      list.hidden = folded.has(vendor);
-      toggle.setAttribute('aria-expanded', String(!list.hidden));
-    };
-    toggle.onclick = () => {
-      if (list.hidden) folded.delete(vendor);
-      else folded.add(vendor);
-      sync();
-    };
-    sync();
+    folds.bind(vendor, toggle, list);
     list.append(...entries.map(row));
     heading.append(toggle);
     section.append(heading, list);
@@ -224,6 +217,7 @@ host.onReady(ctx => {
   setTheme(ctx.theme.mode);
   if (mounted) return;
   mounted = true;
+  folds = modelFolds(host.storage, vendors, ctx.features?.deviceStorage);
   setupTabs();
   const hide = node('button', '全部隐藏', 'bulk-action');
   const separator = node('span', '/');

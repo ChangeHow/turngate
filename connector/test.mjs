@@ -16,6 +16,7 @@ import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
 import { Diagnostics } from './dist/diagnostics.js';
 import { refreshGroup } from './page/refresh.ts';
+import { modelFolds } from './page/model-folds.ts';
 import { skillActivity } from './dist/plugin/skills.js';
 
 const key = 'synthetic-device-key-01234567890123456789';
@@ -84,18 +85,11 @@ test('registration reads inactive templates and only forwards supported reasonin
       { id: 'low', settings: { reasoningEffort: 'low' } },
     ],
   };
-  const { ctx, transforms } = transportContext();
-  const events = new EventEmitter();
+  const { ctx, transforms, emit } = transportContext();
   let resolved = [], reloads = 0;
-  ctx.event.subscribe = async function* ({ types: [type], signal }) {
-    for await (const [done] of on(events, type, { signal })) {
-      yield { type };
-      done();
-    }
-  };
   ctx.model.list = async () => ({ data: resolved });
   ctx.provider.reload = async () => { reloads++; };
-  const notify = () => new Promise(done => assert.ok(events.emit('model.updated', done)));
+  const notify = () => emit({ type: 'model.updated' });
   t.mock.method(globalThis, 'fetch', fixtureFetch());
   const dir = await temp();
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -460,6 +454,75 @@ test('skill activity counts successful loads and unique active sessions without 
   assert.deepEqual(report.skills, [{ name: 'test', daily: [0, 0, 0, 0, 0, 0, 2], previous: 1, sessions: 1 }]);
   assert.ok(!JSON.stringify(report).includes(key));
   assert.deepEqual(skillActivity().report().skills, []);
+});
+
+function modelGroup(folds, vendor) {
+  const list = { id: `models-${vendor}` };
+  const toggle = { setAttribute(name, value) { this[name] = value; } };
+  folds.bind(vendor, toggle, list);
+  return {
+    click: () => toggle.onclick(),
+    check(hidden) {
+      assert.equal(list.hidden, hidden);
+      assert.equal(toggle['aria-expanded'], String(!hidden));
+      assert.equal(toggle['aria-controls'], list.id);
+    },
+  };
+}
+
+test('model groups reopen independently across panel and page, with separate device and instance preferences', async () => {
+  const saved = new Map();
+  const storage = {
+    async get(key, options) { return saved.get(`${options?.scope ?? 'instance'}:${key}`); },
+    async set(key, value, options) { saved.set(`${options?.scope ?? 'instance'}:${key}`, value); },
+  };
+  async function open(device = true) {
+    const folds = modelFolds(storage, ['gpt', 'glm', 'deepseek'], device);
+    await folds.ready;
+    return { gpt: modelGroup(folds, 'gpt'), glm: modelGroup(folds, 'glm'), deepseek: modelGroup(folds, 'deepseek') };
+  }
+  const panel = await open(), page = await open();
+  panel.gpt.check(false);
+  await panel.gpt.click();
+  await page.glm.click();
+  const reopened = await open();
+  reopened.gpt.check(true);
+  reopened.glm.check(true);
+  reopened.deepseek.check(false);
+  await reopened.gpt.click();
+  (await open()).gpt.check(false);
+  const legacy = await open(false);
+  legacy.glm.check(false);
+  await legacy.deepseek.click();
+  (await open(false)).deepseek.check(true);
+  (await open()).deepseek.check(false);
+});
+
+test('model folds survive failed storage and catalog refresh; rapid clicks persist the final choice', async () => {
+  const blocked = Promise.withResolvers();
+  let writes = 0, saved;
+  const storage = {
+    async get() { throw Error('read unavailable'); },
+    async set(key, value) {
+      if (++writes === 1) throw Error('write unavailable');
+      if (writes === 2) await blocked.promise;
+      saved = value;
+    },
+  };
+  const folds = modelFolds(storage, ['gpt'], true);
+  await folds.ready;
+  const initial = modelGroup(folds, 'gpt');
+  initial.check(false);
+  await initial.click();
+  const refreshed = modelGroup(folds, 'gpt');
+  refreshed.check(true);
+  const expand = refreshed.click();
+  refreshed.check(false);
+  const collapse = refreshed.click();
+  refreshed.check(true);
+  blocked.resolve();
+  await Promise.all([expand, collapse]);
+  assert.equal(saved, true);
 });
 
 test('fresh tabs reuse visible results, manual refresh bypasses freshness and inactive timers stop', async t => {
@@ -897,20 +960,25 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
 });
 
 function transportContext(options = { gatewayURL: 'local', apiKey: key }) {
-  const tools = new Map();
+  const tools = new Map(), toolHooks = new Map();
   const transforms = [], hooks = [], shellHooks = [];
   const methods = new Map();
+  const events = new EventEmitter();
   let integration;
   let disposed = 0;
   const registration = () => ({ dispose: async () => { disposed++; } });
   return {
-    tools, transforms, methods, hooks, shellHooks, disposed: () => disposed,
+    tools, toolHooks, transforms, methods, hooks, shellHooks, disposed: () => disposed,
+    emit: event => new Promise(done => assert.ok(events.emit('event', event, done))),
     ctx: {
       options,
-      tool: { transform: async fn => {
-        fn({ add: tool => tools.set(tool.name, tool) });
-        return registration();
-      } },
+      tool: {
+        hook: async (name, fn) => { toolHooks.set(name, fn); return registration(); },
+        transform: async fn => {
+          fn({ add: tool => tools.set(tool.name, tool) });
+          return registration();
+        },
+      },
       integration: {
         transform: async fn => {
           integration = fn;
@@ -929,7 +997,14 @@ function transportContext(options = { gatewayURL: 'local', apiKey: key }) {
         },
         reload: async () => {},
       },
-      event: { async *subscribe() {} },
+      event: {
+        async *subscribe({ types, signal }) {
+          for await (const [event, done] of on(events, 'event', { signal })) {
+            if (types.includes(event.type)) yield event;
+            done();
+          }
+        },
+      },
       model: {
         async list() {
           const providers = [];
@@ -967,7 +1042,7 @@ test('unpinned Code Mode tools refresh the picker and retain partial usage witho
   const { ctx, tools, hooks } = transportContext();
   const { source, observed } = await modelWorkspaces(t, ctx);
   const system = [];
-  hooks.find(h => h.name === 'context').fn({ system });
+  hooks.find(h => h.name === 'context').fn({ system, sessionID: 'one', model: { providerID: 'turngate', id: 'deepseek-test' } });
   async function invoke(name) {
     const tool = tools.get(name);
     assert.deepEqual(tool.options, { codemode: true, pinned: false });
@@ -995,6 +1070,89 @@ test('unpinned Code Mode tools refresh the picker and retain partial usage witho
   assert.equal(partial.today, null);
   assert.deepEqual(partial.quotas, daily.quotas);
   assert.ok(observed.every(r => r.url.startsWith(baseURL) && !r.options.body));
+});
+
+test('delegation maps the effective agent config per session, including implicit models, nesting and switches', async t => {
+  const { ctx, hooks, toolHooks, emit } = transportContext();
+  const native = { providerID: 'openai', id: 'gpt-test-fast', variant: 'high' };
+  const root = { providerID: 'turngate', id: 'deepseek-test', variant: 'low' };
+  const agents = { general: { model: native }, build: { model: { ...native, id: 'gpt-test', variant: 'medium' } } };
+  ctx.agent = { get: async ({ agentID }) => ({ data: agents[agentID] ?? {} }) };
+  const sessions = { other: { model: native }, resumed: { model: root, agent: 'explore' } };
+  ctx.session.get = async ({ sessionID }) => sessions[sessionID] ?? {};
+  ctx.session.context = async () => [
+    { id: 'dispatch', type: 'assistant', model: root },
+    { id: 'later', type: 'assistant', model: native },
+  ];
+  ctx.model.list = async () => ({ data: [native, ...Object.values(agents).map(({ model }) => ({
+    ...model, providerID: 'turngate', variants: [{ id: model.variant }],
+  }))] });
+  await modelWorkspaces(t, ctx);
+  function select(sessionID, model) {
+    const system = [];
+    hooks.find(h => h.name === 'context').fn({ sessionID, model, system });
+    return system.map(part => part.text).join('\n');
+  }
+  async function launch(sessionID, tool, input, messageID = 'dispatch') {
+    const event = { sessionID, messageID, tool, input };
+    await toolHooks.get('execute.before')(event);
+    return event.input;
+  }
+  assert.match(select('root', root), /subagents.*turngate\//i);
+  assert.doesNotMatch(select('other', native), /subagent|session\.create/i);
+  const task = { agent: 'general', description: 'Nested lookup', prompt: 'test' };
+  const [mapped, untouched] = await Promise.all(['root', 'other'].map(id => launch(id, 'subagent', task)));
+  assert.deepEqual(mapped, { ...task, model: 'turngate/gpt-test-fast#high' });
+  assert.deepEqual(untouched, task);
+  assert.equal(agents.general.model.providerID, 'openai');
+  assert.deepEqual(await launch('reloaded', 'subagent', task), mapped);
+  assert.deepEqual(await launch('reloaded', 'subagent', task, 'later'), task);
+  select('child', { ...native, providerID: 'turngate' });
+  const create = { action: 'session.create', parameters: { agent: 'build', ownWork: true, prompt: 'test' } };
+  assert.deepEqual(await launch('child', 'openchamber', create), {
+    action: 'session.create', parameters: { ...create.parameters, model: 'turngate/gpt-test', variant: 'medium' },
+  });
+  assert.deepEqual(await launch('root', 'opencode_session_create', { title: 'Child' }),
+    { title: 'Child', model: 'turngate/deepseek-test#low' });
+  assert.deepEqual(await launch('root', 'openchamber', { action: 'session.create', lead: true }),
+    { action: 'session.create', lead: true, model: 'turngate/deepseek-test', variant: 'low' });
+  const follow = { ...task, agent: 'explore', sessionID: 'resumed' };
+  assert.deepEqual(await launch('root', 'subagent', follow), follow);
+  assert.equal((await launch('root', 'subagent', { ...follow, agent: 'general' })).model, mapped.model);
+  const send = { action: 'session.send', parameters: { sessionId: 'other', prompt: 'test' } };
+  assert.deepEqual(await launch('root', 'openchamber', send), send);
+  sessions.root = { model: root };
+  select('root', native);
+  assert.deepEqual(await launch('root', 'subagent', task), task);
+  await emit({ type: 'session.execution.succeeded', data: { sessionID: 'root' } });
+  assert.deepEqual(await launch('root', 'subagent', task), mapped);
+});
+
+test('explicit model overrides stay on Turngate; unavailable agent defaults inherit without Persistent', async t => {
+  const { ctx, toolHooks } = transportContext();
+  const model = { providerID: 'turngate', id: 'gpt-test', variant: 'persistent' };
+  ctx.session.get = async () => ({ model });
+  ctx.agent = { get: async () => ({ data: { model: { providerID: 'openai', id: 'hidden' } } }) };
+  await modelWorkspaces(t, ctx);
+  async function select(tool, input) {
+    const event = { sessionID: 'restored', messageID: 'dispatch', tool, input };
+    await toolHooks.get('execute.before')(event);
+    return event.input;
+  }
+  assert.equal((await select('subagent', { agent: 'general', model: '' })).model, 'turngate/gpt-test');
+  ctx.agent.get = async () => { throw Error('Agent registry unavailable'); };
+  assert.equal((await select('subagent', { agent: 'general' })).model, 'turngate/gpt-test');
+  const explicit = 'openai/gpt-test-ultrafast#high';
+  assert.equal((await select('subagent', { agent: 'general', model: explicit })).model, 'turngate/gpt-test-ultrafast#high');
+  assert.equal((await select('opencode_session_create', { model: 'other/unknown' })).model, 'turngate/unknown');
+  const input = { action: 'session.create', model: explicit, parameters: { variant: 'low', lead: true } };
+  assert.deepEqual((await select('openchamber', input)).parameters, {
+    model: 'turngate/gpt-test-ultrafast', variant: 'low', lead: true,
+  });
+  const flat = { action: 'session.create', model: 'turngate/gpt-test#high' };
+  assert.deepEqual(await select('openchamber', flat), { ...flat, model: 'turngate/gpt-test', variant: 'high' });
+  await assert.rejects(select('openchamber', { action: 'session.create', parameters: { model: 'openai/', prompt: 'test' } }),
+    /Missing Turngate model ID/);
 });
 
 test('a restarted workspace shows scoped cached models before the live catalog and removes revoked access', async t => {
@@ -1153,7 +1311,7 @@ test('transport options and original device key bind discovery, native providers
     await cleanup();
     await cleanup();
     assert.equal(closed, 1);
-    assert.equal(context.disposed(), 6);
+    assert.equal(context.disposed(), 8);
   } finally {
     await cleanup?.();
     globalThis.fetch = savedFetch;

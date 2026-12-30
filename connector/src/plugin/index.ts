@@ -9,6 +9,7 @@ import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '..
 import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { usageReader } from '../usage.js';
+import { delegation } from './delegation.js';
 import { skillActivity } from './skills.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
@@ -213,6 +214,8 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     }
     const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
     const activity = skillActivity();
+    const delegates = delegation(ctx);
+    if (key && ctx.tool.hook) track(await ctx.tool.hook('execute.before', delegates.before));
     if (dir && ctx.tool.hook) track(await ctx.tool.hook('execute.after', activity.observe));
     track(await ctx.tool.transform(editor => {
       function add(name: string, description: string, read: () => Promise<unknown>) {
@@ -243,14 +246,19 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         'For Turngate, refresh models with turngate_refresh_models or read today’s usage and quotas with turngate_get_usage. '
         + 'Both take {} and return JSON. In Code Mode search for the unpinned tool by name before calling it. '
         + 'Report stale models, unsaved totals and missing data explicitly; unavailable usage is not zero.' });
+      const guidance = key && delegates.context(event.sessionID, event.model);
+      if (guidance) event.system.push({ type: 'text', text: guidance });
     }));
-    async function followModels() {
-      for await (const _ of ctx.event.subscribe({ types: ['model.updated'], signal })) {
+    async function followEvents() {
+      for await (const event of ctx.event.subscribe({ signal, types: [
+        'model.updated', 'session.deleted', 'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted',
+      ] })) {
         if (signal.aborted) break;
-        await run('variants').catch(() => {}); // Keep the last good catalog on a failed read.
+        if (event.type === 'model.updated') await run('variants').catch(() => {}); // Keep the last good catalog on a failed read.
+        else delegates.forget(event.data.sessionID);
       }
     }
-    if (key) void followModels().catch(() => {}); // The host closes the stream on unload.
+    if (key) void followEvents().catch(() => {}); // The host closes the stream on unload.
     if (dir) {
       const scope = randomBytes(12).toString('hex');
       closeIPC = await listen(dir, async (input, path) => {
