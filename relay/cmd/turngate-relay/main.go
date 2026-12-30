@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/ChangeHow/turngate/relay/internal/relay"
 )
@@ -39,16 +41,22 @@ func run() error {
 		return errors.New("relay data listener unavailable")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	status := make(chan os.Signal, 1)
 	signal.Notify(status, syscall.SIGUSR1)
 	defer signal.Stop(status)
 	if address("RELAY_CONTROL_ADDR", "") == "127.0.0.1:0" || address("RELAY_DATA_ADDR", "") == "127.0.0.1:0" {
 		fmt.Fprintln(os.Stderr, "relay listening on", control.Addr(), data.Addr())
 	}
+	logger := log.New(os.Stderr, "", log.LstdFlags|log.LUTC)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		tick := time.NewTicker(15 * time.Second)
+		defer tick.Stop()
 		for {
 			select {
+			case <-tick.C:
+				r.FlushDiagnostics(logger)
 			case <-status:
 				s := r.Stats()
 				fmt.Fprintln(os.Stderr, s.Active, s.UpBytes, s.DownBytes, s.Disconnected, s.RTT.Microseconds())
@@ -56,6 +64,11 @@ func run() error {
 				return
 			}
 		}
+	}()
+	defer func() {
+		cancel()
+		<-done
+		r.FlushDiagnostics(logger)
 	}()
 	if err := r.Serve(ctx, control, data, cert); err != nil && ctx.Err() == nil {
 		return errors.New("relay listener stopped")

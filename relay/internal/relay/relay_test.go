@@ -10,9 +10,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ type fixture struct {
 	*Relay
 	control, data string
 	trust         *tls.Config
+	stop          func()
 }
 
 func startRelay(t *testing.T) *fixture {
@@ -63,7 +66,7 @@ func startRelay(t *testing.T) *fixture {
 	go func() {
 		done <- r.Serve(ctx, control, data, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv})
 	}()
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		select {
 		case err := <-done:
@@ -74,8 +77,9 @@ func startRelay(t *testing.T) *fixture {
 			t.Error("relay did not release connections")
 		}
 	})
+	t.Cleanup(stop)
 	return &fixture{r, control.Addr().String(), data.Addr().String(),
-		&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "relay.test"}}
+		&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "relay.test"}, stop}
 }
 
 func (f *fixture) register(t *testing.T, key string) *yamux.Session {
@@ -169,6 +173,19 @@ func (f *fixture) expect(t *testing.T, active, disconnected, up, down uint64) {
 	}
 }
 
+func (f *fixture) diagnostics(t *testing.T, expected ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	f.FlushDiagnostics(log.New(&out, "", 0))
+	text := out.String()
+	for _, want := range expected {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %s", want, text)
+		}
+	}
+	return text
+}
+
 func TestRelayConnections(t *testing.T) {
 	f := startRelay(t)
 	requireClosed(t, dial(t, f.data))
@@ -209,6 +226,63 @@ func TestRelayConnections(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	requireClosed(t, dial(t, f.data))
+	f.stop()
+	f.diagnostics(t, "event=control_rejected reason=registration count=1 ",
+		"event=control_disconnected reason=replaced count=1 ",
+		"event=control_disconnected reason=eof count=1 ",
+		"event=data_closed reason=session_closed count=2 ")
+}
+
+func TestDisconnectDiagnostics(t *testing.T) {
+	f := startRelay(t)
+	requireClosed(t, dial(t, f.data))
+	home := f.register(t, fixtureKey)
+	private := []byte("opaque-device-bytes")
+	for range 2 {
+		client, host := pair(t, f.data, home)
+		transfer(t, client, host, private)
+		client.CloseWrite()
+		requireClosed(t, host)
+		transfer(t, host, client, private)
+		host.Close()
+		requireClosed(t, client)
+	}
+	client, host := pair(t, f.data, home)
+	transfer(t, host, client, private)
+	host.Close()
+	requireClosed(t, client)
+	client, host = pair(t, f.data, home)
+	transfer(t, client, host, private)
+	if err := client.SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	requireClosed(t, host)
+	n := uint64(3 * len(private))
+	f.expect(t, 0, 4, n, n)
+	if err := home.GoAway(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := home.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	requireClosed(t, dial(t, f.data))
+	text := f.diagnostics(t,
+		"event=data_rejected reason=no_host count=1",
+		"event=stream_open reason=go_away count=1",
+		"event=device_read reason=eof count=2",
+		"event=host_read reason=eof count=1",
+		"event=device_read reason=reset count=1",
+		"max_ms=", "idle_max_ms=",
+	)
+	for _, value := range []string{fixtureKey, string(private), "127.0.0.1", f.control, f.data} {
+		if strings.Contains(text, value) {
+			t.Fatal("diagnostics included connection details or contents")
+		}
+	}
+	if f.diagnostics(t) != "" {
+		t.Fatal("empty window repeated previous diagnostics")
+	}
 }
 
 func TestRegistrationBound(t *testing.T) {
@@ -217,6 +291,7 @@ func TestRegistrationBound(t *testing.T) {
 		dial(t, f.control) // TCP open, TLS handshake not started.
 	}
 	requireClosed(t, dial(t, f.control))
+	f.diagnostics(t, "event=control_rejected reason=capacity count=1 ")
 	if got := f.Stats(); got != (Stats{}) {
 		t.Fatalf("unpaired traffic affected counters: %+v", got)
 	}
@@ -231,6 +306,7 @@ func TestDataBoundAndSlotReuse(t *testing.T) {
 	}
 	f.expect(t, dataLimit, 0, 0, 0)
 	requireClosed(t, dial(t, f.data))
+	f.diagnostics(t, "event=data_rejected reason=capacity count=1 ")
 	hostStream.Close()
 	f.expect(t, dataLimit-1, 1, 0, 0)
 	_, _ = pair(t, f.data, home)

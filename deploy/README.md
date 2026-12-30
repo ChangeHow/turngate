@@ -207,6 +207,24 @@ turngate usage --tier fast --last 24h --by model
 
 `quota_unavailable` 表示厂商额度查询不可用，`quota_snapshot_failed` 表示额度已取得但快照写入失败。用量写入失败时，`usage_totals_failed` 指向日账本，`usage_details_failed` 指向分钟汇总。先检查磁盘空间、目录权限和备份是否配套。
 
+### 定位连接中断
+
+先记下报错时间和时区，在出错设备[导出 Connector 日志](../connector/README.md#导出日志)。按 UTC 对照 Host 和 Relay 的汇总窗口。当前源码版 Relay 每 15 秒向标准错误输出一次非空窗口，正常退出时写出最后一批。使用仓库中的 systemd 单元时，可运行 `journalctl --utc -u turngate-relay.service --since '30 minutes ago'`。
+
+OpenCode 报 `UND_ERR_SOCKET: other side closed` 时，先检查本机 Connector。正式版 `v0.2.8` 在插件卸载时会取消在途请求。如果同一 `instance` 在报错附近同时记录了 `responses` 或 `chat` 的 `result=cancelled` 和 `shutdown`，随后又有新实例 `setup`，请核对当时是否重载了插件。响应头到达前取消可能记作 `http=504`，开始流式读取后取消仍可能显示 `http=200`。单看状态码无法判断超时或成功。
+
+| 观察点 | 解读 |
+| --- | --- |
+| Connector `shutdown`、`drain` | 同一插件实例卸载时仍在执行的请求及其结果。`client_closed` 表示本机读取端提前关闭，`interrupted` 表示 Connector 读取 Host 响应时发生错误 |
+| Relay `device_read`、`host_read` | 首先从设备侧 TCP 或 Host 侧隧道读到结束。`eof` 包含正常关闭和半关闭；`reset` 表示观察到连接重置 |
+| Relay `device_write`、`host_write` | 首先向设备或 Host 写入失败。`reason` 区分 `broken_pipe`、`reset`、`timeout` 等 |
+| Relay `data_closed`、`control_disconnected` | `session_closed` 表示控制会话已关闭；结合控制通道的 `replaced`、`eof`、`timeout` 等核对原因。`relay_shutdown` 表示 Relay 正在停止 |
+| Relay `data_rejected`、`control_rejected`、`stream_open` | 检查未注册 Host（`no_host`）、连接上限（`capacity`）、注册失败或隧道流打开失败 |
+
+每条已配对连接只统计首次观察到的转发结束。`count` 是连接数，`avg_ms`、`max_ms` 是到首次结束的平均和最长耗时，`idle_max_ms` 是这批连接在此之前双向都没有成功转发字节的最长间隔。Host 会回收空闲 90 秒的 HTTP 连接，正在等待下一段回复的请求不受这个空闲时限影响。
+
+Relay 不解密模型请求，也不记录端点地址。连接可复用，网络设备也可能重置连接。仅凭一次 `eof`、`reset` 或 Host `canceled` 无法确定哪台设备或哪个程序发起了关闭。例如，厂商在响应头到达前断开时，Host 会记录 `upstream_transport` 并返回 502。Connector 丢弃错误响应体并关闭连接，此时 Relay 也可能记录 `device_read` 和 `eof`。
+
 # 撤销与回退
 
 - 目录模式：核对 `keys list` 输出后运行 `./bin/turngate-host keys revoke <ID>`。下一次请求立即失效，复用的连接也会重新鉴权。已发给厂商的请求可以继续结束。无须重启，可吊销最后一把密钥。恢复备份时避免还原已吊销的记录。

@@ -749,7 +749,12 @@ test('caller cancellation and Relay loss cancel the vendor, reconnect only serve
     assert.match(new TextDecoder().decode((await reader.read()).value), /chat.completion.chunk/);
     const interrupted = assert.rejects(reader.read());
     if (attempt === 1) controller.abort();
-    else await c.restartRelay();
+    else {
+      const ended = await c.restartRelay();
+      assert.equal((ended['device_read/eof'] ?? 0) + (ended['device_read/reset'] ?? 0), 1);
+      assert.equal(ended['data_closed/relay_shutdown'], 1);
+      assert.equal(ended['control_disconnected/relay_shutdown'], 1);
+    }
     await interrupted;
     await eventually(async () => (await stats(c)).cancellations === attempt, 'upstream cancellation');
   }

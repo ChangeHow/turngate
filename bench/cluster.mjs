@@ -34,7 +34,7 @@ function run(dir, command, args, env) {
   const proc = spawn(resolve(bin, command), args, {
     cwd: dir, env: { ...env, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const state = { connected: 0, firstHTTP: 0, measuredFallback: 0, upgrades: [] };
+  const state = { connected: 0, firstHTTP: 0, measuredFallback: 0, upgrades: [], relayEnds: {} };
   // The final diagnostic window is flushed during shutdown. Wait for stdio too.
   const exited = once(proc, 'close').then(([code]) => { state.exited = true; return code; });
   for (const stream of [proc.stdout, proc.stderr]) {
@@ -55,6 +55,11 @@ function run(dir, command, args, env) {
       if (first) state.firstHTTP += Number(first[1]);
       const fallback = line.match(/event=completed vendor=gpt status=200 .* via=relay provider=codex .* format=sse_fallback stage=terminal .* measured=(\d+) /);
       if (fallback) state.measuredFallback += Number(fallback[1]);
+      const end = line.match(/event=(device_read|host_read|data_closed|control_disconnected) reason=(eof|reset|relay_shutdown|session_closed) count=(\d+) /);
+      if (end) {
+        const key = end[1] + '/' + end[2];
+        state.relayEnds[key] = (state.relayEnds[key] ?? 0) + Number(end[3]);
+      }
       if (/^\d+( \d+){4}$/.test(line)) state.metrics = line.split(' ').map(Number);
     });
   }
@@ -179,8 +184,10 @@ export async function cluster({ production = false, via = address => address, mo
         };
       },
       async restartRelay() {
+        const { relayEnds } = relay.state;
         const resume = await this.pauseRelay();
         await resume();
+        return relayEnds;
       },
       async restartHost(keys) {
         await host.stop();
