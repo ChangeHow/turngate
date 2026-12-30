@@ -358,6 +358,11 @@ async function verify() {
   const source = tag ? { url: `https://github.com/ChangeHow/turngate.git#${tag}` } : { path: install };
   const { guest } = await api('guests', 'POST', source);
   assert.equal(guest.id, 'turngate-connector');
+  if (!split && !/^v0\.2\.[2-5]$/.test(tag)) {
+    assert.equal(guest.entry, 'page/index.html');
+    assert.equal(guest.pageEntry, guest.entry);
+    console.log('Side Panel and Pages registered:', guest.pageEntry);
+  }
   if (tag) {
     assert.equal(guest.source, 'git');
     // The install response omits the origin. Read back the saved catalog row.

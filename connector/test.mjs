@@ -1111,7 +1111,7 @@ test('dist is a standalone executable extension with no runtime dependencies or 
       'page', 'turngate.svg', 'turngate-compress', 'THIRD_PARTY_NOTICES',
     ].sort());
     const { panel, providerLogos } = manifest.openchamber.contributes;
-    assert.deepEqual(Object.keys(manifest.openchamber.contributes).sort(), ['opencodePlugin', 'panel', 'providerLogos', 'quota', 'service']);
+    assert.deepEqual(Object.keys(manifest.openchamber.contributes).sort(), ['opencodePlugin', 'page', 'panel', 'providerLogos', 'quota', 'service']);
     const html = await readFile(join(dir, panel.entry), 'utf8');
     assert.match(html, /<title>Turngate<\/title>/);
     for (const [, asset] of html.matchAll(/(?:href|src)="\.\/([^"]+)"/g)) {
@@ -1160,13 +1160,15 @@ test('manifest and Usage responses conform to the real OpenChamber SDK', {
   const run = spawnSync('bun', ['-e', `
     import { parseManifest } from ${JSON.stringify(join(sdk, 'src/parse.ts'))};
     import { quotaProviderSchemasV1 } from ${JSON.stringify(join(sdk, 'src/service-provider-schemas.ts'))};
-    import { quotaProviderIdOf } from ${JSON.stringify(join(sdk, 'src/manifest.ts'))};
+    import { quotaProviderIdOf, resolvePageEntry } from ${JSON.stringify(join(sdk, 'src/manifest.ts'))};
     import { Provider } from ${JSON.stringify(join(sdk, '../web/node_modules/@opencode/schema/dist/provider.js'))};
     import { Model } from ${JSON.stringify(join(sdk, '../web/node_modules/@opencode/schema/dist/model.js'))};
     const input = await Bun.stdin.json();
     const parsed = parseManifest(input.manifest);
     if (!parsed.ok) throw Error(JSON.stringify(parsed));
-    if (quotaProviderIdOf(parsed.manifest.contributes.panel.id) !== ${JSON.stringify(quotaProvider)}) throw Error('Incorrect native quota provider ID');
+    const { contributes } = parsed.manifest;
+    if (!contributes.panel.entry || resolvePageEntry(contributes) !== contributes.panel.entry) throw Error('Pages must share the side panel entry');
+    if (quotaProviderIdOf(contributes.panel.id) !== ${JSON.stringify(quotaProvider)}) throw Error('Incorrect native quota provider ID');
     for (const value of Object.values(input.results)) quotaProviderSchemasV1.usage.parse(value);
     for (const provider of input.providers) {
       Provider.Info.make(provider.info);
