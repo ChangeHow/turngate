@@ -46,6 +46,12 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内。可选响应头 `Turngate-Usage-Delta: today` 表示支持 `GET /v1/usage/today`，只返回当天的完整分组，跨日重新读取全量。 |
 | `GET /v1/week`、`GET /v1/week/today` | 同一账本的最近七个本地自然日或仅今天，按日期和厂商返回上述字段及 `QPM`（完成分钟的调用峰值）、`TTFT`（成功流从 Host 接收到首段非空正文的毫秒中位数）、`TPS`（已计量成功流输出 Token 合计除以首段正文至完成的总秒数）。缺少指标返回 `null`，没有调用的日期为空对象。跨日重新获取七天。 |
 
+### 账本读取
+
+远端 Connector 仅在读取完整 `GET /v1/usage` 且调用方明确接受 gzip 时，向 Host 发送 `Accept-Encoding: gzip`。Host 验证设备后，可对至少 4,096 字节的账本返回 `Content-Encoding: gzip`，并用 `Vary: Accept-Encoding` 标明协商方式。未协商、旧版和同机入口均可返回原文。模型响应、错误正文、额度和当日增量不参与压缩。
+
+收到 `Turngate-Usage-Delta: today` 后，同一插件实例的日历、今日汇总和工具查询共享历史。`/v1/usage/today` 返回 `{today, unsaved, days: {[today]: {...}}}`；当天没有调用时，分组为空对象。每次用完整当天分组覆盖旧值。Host 日期变化或增量接口返回 404 时重读全量，其他读取错误按不可用处理。设备凭据被拒绝时清除历史。
+
 ### 模型发现
 
 模型 ID 在所有套餐内唯一，匹配 `^[A-Za-z0-9_./:-]{1,128}$`。`vendor` 为 `gpt`、`glm` 或 `deepseek`；`path` 为 `/responses` 或 `/chat/completions`，相对于 `/v1`。`inputLimit` 为正整数，单位为 Token，取自 Codex 可见模型的常规输入窗口 `context_window`。缺少该字段时沿用客户端模型限制。

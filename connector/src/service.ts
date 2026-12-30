@@ -38,6 +38,8 @@ export function startService(env: NodeJS.ProcessEnv = process.env): Server {
       if (path === '/edit') {
         const { id, name, context, hidden } = body ?? {};
         data = { id, name, context, hidden };
+      } else if ((path === '/activity' || path === '/quotas') && body?.reuse === true) {
+        data = { reuse: true };
       } else if (path === '/quota') {
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {
           log.add(action, 'invalid');

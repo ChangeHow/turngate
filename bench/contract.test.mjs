@@ -514,7 +514,10 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.ok(week.days.at(-1).vendors.deepseek.metrics[2] >= 1);
   assert.deepEqual(await reader.week(), week);
   assert.deepEqual(await reader.activity(), await reader.activity());
-  assert.deepEqual(reads, ['/week', '/week/today', '/usage', '/usage/today']);
+  const [daily, projected] = await Promise.all([reader.today(), reader.vendors()]);
+  assert.equal(daily.today.Calls, 4);
+  assert.deepEqual(projected.deepseek, deepseek);
+  assert.deepEqual(reads, ['/week', '/week/today', '/usage', '/usage/today', '/usage/today', '/quota']);
   assert.equal((await get(c.baseURL, '/week', 'invalid')).status, 401);
   const { days, unsaved } = await usage(c);
   assert.equal(unsaved, false);
@@ -527,6 +530,42 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.deepEqual(JSON.parse(await readFile(c.ledger, 'utf8')), days);
   await c.restartHost();
   assert.deepEqual((await usage(c)).days, days);
+});
+
+test('remote history opts in to gzip across worker upgrades; deltas and failed auth stay uncompressed', async t => {
+  const counts = { Calls: 1, Failures: 0, Interrupted: 0, Measured: 1, Input: 10, Output: 2, Cached: 0, Bytes: 50 };
+  const history = Object.fromEntries(Array.from({ length: 50 }, (_, i) =>
+    [new Date(Date.UTC(2025, 0, i + 1)).toISOString().slice(0, 10), { deepseek: counts }]));
+  const c = await cluster({ history, upgrade: true });
+  t.after(c.close);
+  async function check() {
+    const response = await get(c.baseURL, '/usage', c.key);
+    assert.equal(response.headers.get('content-encoding'), 'gzip');
+    assert.equal(response.headers.get('turngate-usage-delta'), 'today');
+    const data = await response.json();
+    assert.deepEqual(data.days, history);
+    const plain = await fetch(c.baseURL + '/usage', {
+      headers: { authorization: `Bearer ${c.key}`, 'accept-encoding': 'identity, gzip;q=0' },
+    });
+    assert.equal(plain.headers.get('content-encoding'), null);
+    assert.deepEqual(await plain.json(), data);
+    const local = await fetch(c.local + '/v1/usage', {
+      headers: { authorization: `Bearer ${c.key}`, 'accept-encoding': 'gzip' },
+    });
+    assert.equal(local.headers.get('content-encoding'), null);
+    assert.deepEqual(await local.json(), data);
+    const today = await get(c.baseURL, '/usage/today', c.key);
+    assert.equal(today.headers.get('content-encoding'), null);
+    assert.deepEqual((await today.json()).days, { [data.today]: {} });
+  }
+  await check();
+  const upgrade = await c.upgrade();
+  await upgrade('applied');
+  await check();
+  const denied = await get(c.baseURL, '/usage', 'invalid');
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get('content-encoding'), null);
+  assert.equal(denied.headers.get('turngate-usage-delta'), null);
 });
 
 test('an existing Connector keeps its history when Host adds Codex model and tier accounting', async t => {
@@ -711,9 +750,17 @@ test('a complete Responses stream survives a vendor disconnect after the termina
   });
 });
 
-test('a native reader stopping at response.completed preserves the terminal result', async t => {
-  const c = await cluster();
+async function panelCluster(t) {
+  const c = await cluster({ onModelEnd: rejected => panel.invalidate(rejected) });
   t.after(c.close);
+  const panel = usageReader(c.key, undefined, fetch, c.baseURL);
+  const reopen = async () => (await panel.activity(true)).summary.today;
+  assert.equal((await reopen()).Calls, 0);
+  return { c, reopen };
+}
+
+test('a native reader stopping at response.completed preserves the terminal result', async t => {
+  const { c, reopen } = await panelCluster(t);
   const data = body({ model: 'fixture-gpt', input: 'test', _fixture: 'hold-after-terminal' });
   const res = await post(c, data, '/responses');
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -732,6 +779,7 @@ test('a native reader stopping at response.completed preserves the terminal resu
   assert.deepEqual(counts, {
     Calls: 1, Measured: 1, Failures: 0, Interrupted: 0, Input: 100, Output: 2, Cached: 10, Bytes: data.length,
   });
+  assert.equal((await reopen()).Measured, 1);
 });
 
 test('an HTTP 200 vendor interruption keeps trailing usage and survives a Host restart', async t => {
@@ -752,8 +800,7 @@ test('an HTTP 200 vendor interruption keeps trailing usage and survives a Host r
 });
 
 test('caller cancellation and Relay loss cancel the vendor, reconnect only serves a new request', async t => {
-  const c = await cluster();
-  t.after(c.close);
+  const { c, reopen } = await panelCluster(t);
   const held = body({ _fixture: 'hold' });
   for (const attempt of [1, 2]) {
     const controller = new AbortController();
@@ -770,6 +817,8 @@ test('caller cancellation and Relay loss cancel the vendor, reconnect only serve
     }
     await interrupted;
     await eventually(async () => (await stats(c)).cancellations === attempt, 'upstream cancellation');
+    await eventually(async () => total((await usage(c)).days, 'deepseek').Interrupted === attempt, 'interruption settlement');
+    assert.equal((await reopen()).Interrupted, attempt);
   }
   const next = await post(c, body());
   assert.match(await next.text(), /data: \[DONE\]/);

@@ -1,4 +1,4 @@
-.PHONY: all host cli relay relay-linux-amd64 connector check check-host check-relay check-connector fixture contract bench bench-link bench-codecs bench-levels check-web
+.PHONY: all host cli relay relay-linux-amd64 connector check check-host check-relay check-connector fixture contract bench bench-link bench-codecs bench-usage bench-levels check-web
 
 all: host relay connector
 
@@ -46,6 +46,9 @@ bench-link: all fixture
 
 bench-codecs: all fixture
 	node bench/codecs.mjs
+
+bench-usage: all fixture
+	node bench/usage.mjs
 
 bench-levels:
 	go -C connector/compress test -run '^$$' -bench '^BenchmarkZstdLevels$$' -benchtime=15x

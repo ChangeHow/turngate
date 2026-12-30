@@ -187,11 +187,8 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 			jsonOut(w, list)
 		case "/v1/quota":
 			g.writeQuotas(w, g.quotas(req.Context()), start)
-		case "/v1/usage":
-			w.Header().Set("Turngate-Usage-Delta", "today")
-			jsonOut(w, g.stats.snapshot())
-		case "/v1/usage/today":
-			jsonOut(w, g.stats.currentDay())
+		case "/v1/usage", "/v1/usage/today":
+			g.stats.writeUsage(w, path == "/v1/usage/today", relay && req.Header.Get("Accept-Encoding") == "gzip")
 		case "/v1/week", "/v1/week/today":
 			jsonOut(w, g.stats.week(time.Now(), path == "/v1/week/today"))
 		case "/health":

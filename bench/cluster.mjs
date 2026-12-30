@@ -92,7 +92,7 @@ function run(dir, command, args, env) {
   };
 }
 
-export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false, history, upgrade = false } = {}) {
+export async function cluster({ production = false, via = address => address, models = {}, paired = false, managed = false, history, upgrade = false, onModelEnd } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'turngate-'));
   let host, relay, transport, control, data;
   const close = async () => {
@@ -157,7 +157,7 @@ export async function cluster({ production = false, via = address => address, mo
     await startHost();
     const options = paired ? { gatewayURL: dataEndpoint.replace(/^127\.0\.0\.1:/, 'localhost:') }
       : { relayAddress: dataEndpoint, gatewayServerName: 'gateway.test', gatewayCA: gateway.ca };
-    transport = await openTransport(options, key);
+    transport = await openTransport(options, key, undefined, undefined, undefined, onModelEnd);
     return {
       dir, installed, key, ledger, options, manage, report, relayCA: outer.ca, baseURL: transport.baseURL,
       get local() { return host.state.host; },

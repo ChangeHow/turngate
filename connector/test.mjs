@@ -414,6 +414,131 @@ test('a quota outage retains discovered vendors; rejected pairing never exposes 
   assert.ok(!JSON.stringify(denied).includes('upstream details'));
 });
 
+test('activity, today and vendor totals share deltas, refetch on rollover and never turn a failed read into zero', async () => {
+  const observed = [];
+  const full = data => Response.json(data, { headers: { 'Turngate-Usage-Delta': 'today' } });
+  const source = { '/usage': full(usage), '/usage/today': { ...usage, unsaved: true } };
+  const reader = usageReader(key, signal(), fixtureFetch(source, observed));
+  assert.equal((await reader.today()).today.Calls, 3);
+  const [activity, daily, vendors] = await Promise.all([reader.activity(), reader.today(), reader.vendors()]);
+  assert.deepEqual(activity.summary, daily);
+  assert.equal(daily.unsaved, true);
+  assert.equal(vendors.gpt.usage.windows.today.value.count, 3);
+  assert.deepEqual(observed.map(r => r.url.slice(baseURL.length)), ['/usage', '/usage/today', '/quota']);
+  source['/usage/today'] = new Response('', { status: 503 });
+  assert.equal((await reader.today()).today, null);
+  source['/usage/today'] = { today: '2026-12-30', days: { '2026-12-30': {} } };
+  source['/usage'] = full({ today: '2026-12-30', days: usage.days });
+  assert.equal((await reader.today()).today.Calls, 0);
+  const updated = await reader.activity();
+  assert.equal(updated.days.at(-2).value, 3);
+  assert.equal(updated.days.at(-1).date, '2026-12-30');
+  source['/usage/today'] = new Response('', { status: 404 });
+  source['/usage'] = usage;
+  assert.equal((await reader.today()).today.Calls, 3);
+  assert.deepEqual(observed.slice(3).map(r => r.url.slice(baseURL.length)),
+    ['/usage/today', '/usage/today', '/usage', '/usage/today', '/usage/today', '/usage']);
+});
+
+test('only a new panel reuses recent data within one pairing; updates, rejection and expiry invalidate it', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 29, 10, 5) });
+  const observed = [];
+  const source = { '/usage': usage, '/quota': quota };
+  const fetchData = fixtureFetch(source, observed);
+  const reader = usageReader(key, signal(), fetchData);
+  const open = () => Promise.all([reader.activity(true), reader.quotas(true)]);
+  await open();
+  t.mock.timers.tick(12_000);
+  const [calendar, plans] = await open();
+  assert.deepEqual([calendar.ageMs, plans.ageMs], [12_000, 12_000]);
+  assert.equal(plans.quotas.find(q => q.label === 'GLM').status, 'unavailable');
+  assert.equal(observed.length, 2);
+  await usageReader(key, signal(), fetchData).activity(true);
+  assert.equal(observed.length, 3);
+  t.mock.timers.tick(18_000);
+  await open();
+  assert.equal(observed.length, 5);
+  source['/usage'] = { ...usage, days: {} };
+  reader.invalidate();
+  assert.equal((await open())[0].summary.today.Calls, 0);
+  assert.equal(observed.length, 7);
+  source['/usage'] = { ...usage, unsaved: true };
+  assert.equal((await reader.activity()).summary.unsaved, true);
+  assert.equal((await reader.activity(true)).summary.unsaved, true);
+  assert.equal(observed.length, 9);
+  source['/usage'] = usage;
+  await reader.today();
+  source['/quota'] = { deepseek: quota.deepseek };
+  await reader.native();
+  const [latest, updated] = await open();
+  assert.equal(latest.summary.today.Calls, 3);
+  assert.deepEqual(updated.quotas.map(q => q.label), ['DeepSeek']);
+  assert.equal(observed.length, 11);
+  source['/quota'] = new Response('', { status: 401 });
+  assert.equal((await reader.native()).usage, null);
+  source['/usage'] = new Response('', { status: 403 });
+  const [denied, missing] = await open();
+  assert.equal(denied.summary.today, null);
+  assert.deepEqual(missing.quotas, []);
+});
+
+test('reopening after a model finishes never joins an earlier read or reuses it across a possible midnight', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 29, 18, 14, 58) });
+  const before = Promise.withResolvers(), after = Promise.withResolvers();
+  const replies = [before.promise, after.promise, Response.json({ today: '2026-12-30', days: {} })];
+  const reader = usageReader(key, signal(), async () => replies.shift());
+  const first = reader.today();
+  reader.invalidate();
+  const second = reader.activity(true);
+  before.resolve(Response.json({ ...usage, days: {} }));
+  assert.equal((await first).today.Calls, 0);
+  const concurrent = reader.today();
+  after.resolve(Response.json(usage));
+  assert.equal((await second).summary.today.Calls, 3);
+  assert.equal((await concurrent).today.Calls, 3);
+  assert.equal((await reader.activity(true)).summary.today.Calls, 3);
+  t.mock.timers.tick(2000);
+  const next = await reader.activity(true);
+  assert.equal(next.days.at(-1).date, '2026-12-30');
+  assert.equal(next.summary.today.Calls, 0);
+});
+
+test('separately loaded workspaces invalidate only their own pairing, including a draining model call', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 29, 10, 5) });
+  const { usageReader: otherWorkspace } = await import('./dist/usage.js?workspace');
+  const panel = new AbortController(), model = new AbortController();
+  t.after(() => { panel.abort(); model.abort(); });
+  const source = { '/usage': usage, '/quota': quota };
+  const observed = [];
+  const reader = usageReader(key, panel.signal, fixtureFetch(source, observed), baseURL, undefined, undefined, 'paired');
+  const other = scope => otherWorkspace(key, model.signal, fixtureFetch(), baseURL, undefined, undefined, scope);
+  const sender = other('paired');
+  const open = () => Promise.all([reader.activity(true), reader.quotas(true)]);
+  await open();
+  other('different').invalidate(true);
+  await open();
+  assert.equal(observed.length, 2);
+  source['/usage'] = { ...usage, days: {} };
+  source['/quota'] = { deepseek: quota.deepseek };
+  sender.invalidate();
+  const [calendar, plans] = await open();
+  assert.equal(calendar.summary.today.Calls, 0);
+  assert.deepEqual(plans.quotas.map(q => q.label), ['DeepSeek']);
+  assert.equal(observed.length, 4);
+  model.abort();
+  source['/usage'] = usage;
+  sender.invalidate();
+  assert.equal((await reader.activity(true)).summary.today.Calls, 3);
+});
+
+test('a malformed quota snapshot cannot mask recovery on reopening', async () => {
+  const source = { '/quota': { deepseek: { status: 'ok', windows: [{ name: 'CNY', balance: 'unknown' }] } } };
+  const reader = usageReader(key, signal(), fixtureFetch(source));
+  assert.equal((await reader.quotas(true)).quotas[0].status, 'unavailable');
+  source['/quota'] = { deepseek: quota.deepseek };
+  assert.equal((await reader.quotas(true)).quotas[0].status, 'ok');
+});
+
 test('weekly history loads lazily, coalesces, replaces today and refetches on Host midnight', async () => {
   const observed = [];
   const days = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`2026-12-${23 + i}`, {}]));
@@ -541,6 +666,24 @@ test('fresh tabs reuse visible results, manual refresh bypasses freshness and in
   assert.equal(calls, 2);
   tab(true);
   assert.equal(calls, 3);
+  tab(false);
+});
+
+test('a remounted panel refreshes when the original interval ends and only reuses data on first show', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1 });
+  const reads = [];
+  const tab = refreshGroup([], 30_000, async initial => {
+    reads.push(initial);
+    if (initial) return 27_000;
+  }, true);
+  tab(true);
+  await tab.refresh();
+  t.mock.timers.tick(2999);
+  assert.deepEqual(reads, [true]);
+  t.mock.timers.tick(1);
+  await tab.refresh();
+  await tab.refresh();
+  assert.deepEqual(reads, [true, false, false]);
   tab(false);
 });
 

@@ -76,7 +76,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","model":"fixture-gp
 
 // A raw contract client can pause the stream until it sees the first argument
 // fragment. OpenCode instead executes the read and sends back the tool result.
-func fixtureTool(w http.ResponseWriter, r *http.Request, release <-chan struct{}, paused *atomic.Bool) {
+func fixtureTool(w http.ResponseWriter, r *http.Request, release <-chan struct{}, paused *atomic.Bool, id string) {
 	first := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}` + "\n\n"
 	last := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"turngate-fixture.txt\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
 		`data: {"choices":[],"usage":{"prompt_tokens":19,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":12}}}` + "\n\ndata: [DONE]\n\n"
@@ -104,7 +104,11 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 	} else if release == nil {
 		// A thinking-mode Chat tool round must carry the opaque marker back
 		// on the assistant message that requested the tool.
-		io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"reasoning_content":"turngate-reasoning-marker"}}]}`+"\n\n")
+		io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"reasoning_content":"turngate-reasoning-marker`+id+`"}}]}`+"\n\n")
+	}
+	if id != "" {
+		replace := strings.NewReplacer("call_1", "call_"+id, "fc_1", "fc_"+id, "turngate-fixture.txt", "turngate-"+id+".txt")
+		first, last = replace.Replace(first), replace.Replace(last)
 	}
 	io.WriteString(w, first)
 	w.(http.Flusher).Flush()
@@ -121,6 +125,7 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 }
 
 var reminderUTC = regexp.MustCompile(`(?:The task deadline is |It is )(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC)`)
+var parallelRead = regexp.MustCompile(`turngate-parallel-read-([a-f0-9]{8})`)
 
 func persistentSession(data []byte) bool {
 	if !bytes.Contains(data, []byte("persistent_mode")) || !bytes.Contains(data, []byte("current_time_reminder")) {
@@ -402,6 +407,22 @@ func TestFixtureHost(t *testing.T) {
 				thinkingMu.Lock()
 				thinking[variant]++
 				thinkingMu.Unlock()
+				// Parallel sessions cannot share the single-step /read-next flag.
+				// Each prompt names a different file, call and expected receipt.
+				if rounds := parallelRead.FindAllSubmatch(data, -1); len(rounds) > 0 {
+					id := string(rounds[len(rounds)-1][1])
+					if !bytes.Contains(data, []byte(`"call_`+id+`"`)) {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fixtureTool(w, r, nil, nil, id)
+						return
+					}
+					chat := r.URL.Path != "/backend-api/codex/responses"
+					if !bytes.Contains(data, []byte("turngate-file-receipt-"+id)) ||
+						(chat && !bytes.Contains(data, []byte(`"reasoning_content":"turngate-reasoning-marker`+id+`"`))) {
+						http.Error(w, "mismatched parallel tool result", 400)
+						return
+					}
+				}
 			}
 		}
 		native := readNext.Swap(false)
@@ -429,11 +450,11 @@ func TestFixtureHost(t *testing.T) {
 				}
 				expectResult.Store(true)
 				if !pauseRead.Swap(false) {
-					fixtureTool(w, r, nil, nil)
+					fixtureTool(w, r, nil, nil, "")
 					return
 				}
 			}
-			fixtureTool(w, r, release, &paused)
+			fixtureTool(w, r, release, &paused, "")
 			return
 		}
 		if expectResult.Swap(false) {

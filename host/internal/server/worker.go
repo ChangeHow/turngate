@@ -183,6 +183,9 @@ func workerProxy(session *yamux.Session) *httputil.ReverseProxy {
 				"Authorization":    in.Header.Values("Authorization"),
 				"Content-Encoding": in.Header.Values("Content-Encoding"),
 			}
+			if in.Method == "GET" && in.URL.Path == "/v1/usage" && in.Header.Get("Accept-Encoding") == "gzip" {
+				out.Header.Set("Accept-Encoding", "gzip")
+			}
 			out.GetBody, out.Trailer = nil, nil
 		},
 		FlushInterval: -1,

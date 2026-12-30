@@ -61,7 +61,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     }
     if (key) {
       try {
-        transport = await connectTransport(options, key, adapterKey, undefined, diagnostics);
+        transport = await connectTransport(options, key, adapterKey, undefined, diagnostics, rejected => usage.invalidate(rejected));
         diagnostics.add('setup', String(options.gatewayURL).trim().toLowerCase() === 'local' ? 'local' : 'remote');
       } catch (err) {
         if (!(err instanceof PairingError)) throw err;
@@ -81,6 +81,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     const token = key ? deviceToken(key) : null;
     const cache = dir && key && token ? catalogCache(dir, options, key, token) : undefined;
     let current = await cache?.load() ?? catalog([]);
+    const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics, cache?.scope);
     let cached = current.length > 0;
     if (cached) warning = '已显示缓存模型，正在更新…';
     let variants: ReturnType<typeof configuredVariants> = new Map();
@@ -113,6 +114,7 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       if (signal.aborted) return current;
       retrying = false;
       if ([401, 403].includes(response.status ?? 0)) {
+        usage.invalidate(true);
         denied = true;
         cached = false;
         connected = false;
@@ -212,7 +214,6 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       });
       return task;
     }
-    const usage = usageReader(key, signal, fetch, targetURL, () => current.map(provider => provider.vendor), diagnostics);
     const instance = dir ? openChamberStateFor(dir) : undefined;
     const delegates = delegation(ctx);
     if (key && ctx.tool.hook) track(await ctx.tool.hook('execute.before', delegates.before));
@@ -267,10 +268,10 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
           await ctx.model.list();
           if (cached) return { connected, warning, models: rows, retrying: true };
         }
-        if (path === '/activity') return { ...await usage.activity(), scope };
+        if (path === '/activity') return { ...await usage.activity(body?.reuse === true), scope };
         if (path === '/week') return { ...await usage.week(), scope };
         if (path === '/skills') return ctx.tool.hook ? instance.activity.report() : { skills: null, sessions: 0, dates: [] };
-        if (path === '/quotas') return { ...await usage.quotas(), scope };
+        if (path === '/quotas') return { ...await usage.quotas(body?.reuse === true), scope };
         if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {

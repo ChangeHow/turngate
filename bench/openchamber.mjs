@@ -305,6 +305,19 @@ async function verifyPersistent(templates, catalog) {
   console.log('Astra and Fast: native Persistent settings, session reminders, 24h budget and store:false verified');
 }
 
+function checkRead(steps, vendor, id, file) {
+  assert.ok(!steps.some(s => JSON.stringify(s.error ?? '').includes('UND_ERR_SOCKET')), 'Connector interrupted a native tool stream (UND_ERR_SOCKET)');
+  assert.equal(steps.length, 2, `Expected a tool and a final step for ${vendor}`);
+  assert.ok(steps.every(s => s.model.providerID === providerFor(vendor) && s.model.id === id && !s.retry && !s.error && !s.credentialID));
+  const parts = steps.flatMap(step => step.content);
+  const tools = parts.filter(p => p.type === 'tool');
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, 'read');
+  assert.equal(tools[0].state.status, 'completed');
+  assert.equal(tools[0].state.input.path, file);
+  assert.ok(parts.some(p => p.type === 'text' && p.text === 'ok'.repeat(vendor === 'gpt' ? 1 : 64)));
+}
+
 async function resumeWithTool({ path, first, vendor, id, variant }, reload = false) {
   const counts = async () => total((await json(c.baseURL, '/usage', c.key)).days, vendor);
   const before = await counts();
@@ -341,17 +354,8 @@ async function resumeWithTool({ path, first, vendor, id, variant }, reload = fal
   await prompt;
   await api(`experimental/${path}/wait`, 'POST');
   const { data } = await api(`${path}/message?type=assistant`);
-  const steps = data.filter(s => s.id !== first);
-  assert.ok(!steps.some(s => JSON.stringify(s.error ?? '').includes('UND_ERR_SOCKET')), 'Connector interrupted a native tool stream (UND_ERR_SOCKET)');
-  assert.ok(data.length === 3 && steps.length === 2, `Expected a tool and a final step for ${vendor}`);
-  assert.ok(steps.every(s => s.model.providerID === providerFor(vendor) && s.model.id === id && !s.retry && !s.error && !s.credentialID));
-  const parts = steps.flatMap(step => step.content);
-  const tools = parts.filter(p => p.type === 'tool');
-  assert.equal(tools.length, 1);
-  assert.equal(tools[0].name, 'read');
-  assert.equal(tools[0].state.status, 'completed');
-  assert.equal(tools[0].state.input.path, 'turngate-fixture.txt');
-  assert.ok(parts.some(p => p.type === 'text' && p.text === 'ok'.repeat(vendor === 'gpt' ? 1 : 64)));
+  assert.equal(data.length, 3);
+  checkRead(data.filter(s => s.id !== first), vendor, id, 'turngate-fixture.txt');
   if (upgrade) {
     const end = await stats();
     assert.ok(end.vendorPID > 0 && end.vendorPID !== start.vendorPID);
@@ -371,6 +375,43 @@ async function resumeWithTool({ path, first, vendor, id, variant }, reload = fal
   assert.equal(after.Cached - before.Cached, 12 + (vendor === 'gpt' ? 10 : 9000));
   assert.equal((await thinkingStats())[variant] - thinkingBefore, 2, `Thinking controls missing from tool round: ${variant}`);
   console.log('Session resumed with native read tool and returned result:', vendor);
+}
+
+async function parallelTools(page, concurrency, rounds) {
+  const stats = async () => (await fetch(c.upstream + '/stats')).json();
+  const before = await stats();
+  const ledger = (await page('/activity')).summary.today;
+  const vendors = Object.keys(ids);
+  const sessions = await Promise.all(Array.from({ length: concurrency }, async (_, i) => {
+    const vendor = vendors[i % vendors.length];
+    const model = { providerID: providerFor(vendor), id: ids[vendor], variant: vendor === 'gpt' ? 'high' : 'max' };
+    const { data: { id } } = await api('session', 'POST', { title: 'Parallel tool fixture', model });
+    return { path: `session/${id}`, vendor, seen: new Set() };
+  }));
+  // Cross the large-request compression threshold on both sides of each tool.
+  const history = 'turngate-first-turn 多行 "<&>"\n'.repeat(5000);
+  for (let round = 0; round < rounds; round++) {
+    await Promise.all(sessions.map(async ({ path, vendor, seen }, i) => {
+      const id = (round * concurrency + i).toString(16).padStart(8, '0');
+      const file = `turngate-${id}.txt`;
+      await writeFile(join(chats, file), `turngate-file-receipt-${id}\n`, { mode: 0o600 });
+      await api(`${path}/prompt`, 'POST', { text: `${round ? '' : history}turngate-parallel-read-${id}` });
+      await api(`experimental/${path}/wait`, 'POST');
+      const { data } = await api(`${path}/message?type=assistant`);
+      assert.equal(data.length, 2 * (round + 1));
+      const steps = data.filter(s => !seen.has(s.id));
+      checkRead(steps, vendor, ids[vendor], file);
+      for (const step of steps) seen.add(step.id);
+    }));
+  }
+  const expected = 2 * concurrency * rounds;
+  const end = await stats();
+  assert.equal(end.requests - before.requests, expected, 'Unexpected tool continuation or retry');
+  const { summary } = await page('/activity', { reuse: true });
+  assert.equal(summary.unsaved, false);
+  for (const field of ['Calls', 'Measured']) assert.equal(summary.today[field] - ledger[field], expected);
+  for (const field of ['Failures', 'Interrupted']) assert.equal(summary.today[field], ledger[field]);
+  console.log(`${concurrency} parallel sessions, ${concurrency * rounds} native reads, ${expected} measured requests, no retries or interruptions`);
 }
 
 async function verify() {
@@ -556,6 +597,11 @@ async function verify() {
   const initial = found.map(({ providerID, id }) => ({ providerID, id, variant: id === ids.gpt ? 'xhigh' : 'max' }));
   initial.push({ ...model, variant: 'none' });
   const sessions = await Promise.all(initial.map(item => sessionTurn(item)));
+  if (!tag) {
+    const reopened = await page('/activity', { reuse: true });
+    assert.equal(reopened.summary.today.Measured, 7, 'Reopening must include newly finished model requests');
+    assert.equal(reopened.summary.unsaved, false);
+  }
   const thinking = await thinkingStats();
   assert.deepEqual(thinking, Object.fromEntries(sessions.map(s => [s.variant, 1])));
   const after = (await json(c.baseURL, '/usage', c.key)).days;
@@ -583,6 +629,7 @@ async function verify() {
     assert.equal(counts.Failures, session ? 2 : 1);
     assert.equal(counts.Measured, 2);
     assert.equal(await requests(), before + 1);
+    if (!tag) assert.equal((await page('/activity', { reuse: true })).summary.today.Failures, session ? 2 : 1);
     assert.equal((await (await fetch(c.upstream + '/stats')).json()).rateLimited, session ? 2 : 1,
       'Expected the synthetic vendor to issue HTTP 429');
   }
@@ -631,6 +678,7 @@ async function verify() {
     if (supportsDrain) await resumeWithTool(await sessionTurn({ providerID: 'turngate', id: 'gpt-6.3-astra' }), true);
     await verifyExport(page, [rename.name, firstURL, secondURL, await adapterURL()]);
   }
+  if (!tag) await parallelTools(page, 6, 2);
   const saved = await readFile(c.ledger, 'utf8');
   for (const marker of ['turngate-first-turn', 'turngate-second-turn', 'turngate-fixture.txt', 'turngate-file-receipt', 'turngate-reasoning-marker', 'call_1']) {
     assert.ok(!saved.includes(marker), 'Host ledger contains session or tool data');

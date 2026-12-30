@@ -132,7 +132,7 @@ async function destination(options: Record<string, unknown>, key: string) {
 // paired key can also call a co-located Host directly, without this adapter.
 export async function openTransport(
   options: Record<string, unknown>, key: string, adapterKey?: string, codec: Compressor = compressor(),
-  diagnostics?: Diagnostics,
+  diagnostics?: Diagnostics, onModelEnd?: (rejected: boolean) => void,
 ): Promise<Transport> {
   if (!gatewayKey(key) || (adapterKey !== undefined && !gatewayKey(adapterKey))) throw Error('Invalid device key');
   const remote = await destination(options, key);
@@ -190,9 +190,17 @@ export async function openTransport(
       diagnostics?.add(scope, result, status, elapsed, headersMs, route, tier);
       if (closed && post) diagnostics?.add('drain', result, status, elapsed, headersMs, route, tier);
       if (!res.writableFinished) controller.abort();
+      // A panel cache failure must not interrupt other streams or shutdown.
+      if (post && onModelEnd) {
+        try { onModelEnd(status === 401 || status === 403); }
+        catch { diagnostics?.add('usage', 'dropped'); }
+      }
     });
     try {
       const headers: Record<string, string> = { authorization, 'accept-encoding': 'identity' };
+      const history = remote && path === '/v1/usage' &&
+        req.headers['accept-encoding']?.split(',').some(value => value.trim().toLowerCase() === 'gzip');
+      if (history) headers['accept-encoding'] = 'gzip';
       let body: Buffer | undefined;
       if (post) {
         const result = await payload(req, compress, zstd, controller.signal, diagnostics);
@@ -225,6 +233,7 @@ export async function openTransport(
         if (path === '/v1/usage' && incoming.headers['turngate-usage-delta'] === 'today') {
           res.setHeader('Turngate-Usage-Delta', 'today');
         }
+        if (history && incoming.headers['content-encoding'] === 'gzip') res.setHeader('Content-Encoding', 'gzip');
         res.writeHead(status, {
           'content-type': incoming.headers['content-type'] ?? 'application/json',
           'cache-control': 'no-store',

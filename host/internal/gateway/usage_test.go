@@ -253,14 +253,14 @@ func TestLedgerWriteRecovery(t *testing.T) {
 	}
 	key := usageKey{Vendor: "glm", Provider: "glm-coding", Model: "glm-5.4", Tier: "standard"}
 	l.record(time.Now(), key, counts{Calls: 1, Failures: 1, Interrupted: 1})
-	if !bytes.Contains(l.snapshot().(json.RawMessage), []byte(`"unsaved":true`)) {
+	if !bytes.Contains(l.snapshot(false), []byte(`"unsaved":true`)) {
 		t.Fatal("failed write hidden")
 	}
 	if err = os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	l.record(time.Now(), key, counts{Calls: 1})
-	if !bytes.Contains(l.snapshot().(json.RawMessage), []byte(`"unsaved":false`)) {
+	if !bytes.Contains(l.snapshot(false), []byte(`"unsaved":false`)) {
 		t.Fatal("recovery not reported")
 	}
 	reopened, err := openLedger(path)
@@ -334,8 +334,8 @@ func TestLedgerConcurrentPersistenceAndReopen(t *testing.T) {
 		Today string
 		Days  map[string]map[string]counts
 	}
-	raw, ok := reopened.snapshot().(json.RawMessage)
-	if !ok || json.Unmarshal(raw, &state) != nil || state.Today == "" {
+	raw := reopened.snapshot(false)
+	if json.Unmarshal(raw, &state) != nil || state.Today == "" {
 		t.Fatal("snapshot no longer has the expected JSON shape")
 	}
 	oldDay := state.Days["2025-01-01"]["gpt"]

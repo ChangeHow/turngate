@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,23 +89,43 @@ func (c counts) valid() bool {
 }
 
 func today() string { return time.Now().Format(time.DateOnly) }
-func (l *ledger) snapshot() any {
-	l.Lock()
-	defer l.Unlock()
-	b, _ := json.Marshal(map[string]any{"today": today(), "days": l.days, "unsaved": l.unsaved})
-	return json.RawMessage(b)
-}
-func (l *ledger) currentDay() any {
+
+func (l *ledger) snapshot(delta bool) []byte {
 	l.Lock()
 	defer l.Unlock()
 	day := today()
-	rows := l.days[day]
-	if rows == nil {
-		rows = map[string]counts{}
+	days := l.days
+	if delta {
+		rows := days[day]
+		if rows == nil {
+			rows = map[string]counts{}
+		}
+		days = map[string]map[string]counts{day: rows}
 	}
-	b, _ := json.Marshal(map[string]any{"today": day, "days": map[string]any{day: rows}, "unsaved": l.unsaved})
-	return json.RawMessage(b)
+	var b bytes.Buffer
+	json.NewEncoder(&b).Encode(map[string]any{"today": day, "days": days, "unsaved": l.unsaved})
+	return b.Bytes()
 }
+
+func (l *ledger) writeUsage(w http.ResponseWriter, delta, compress bool) {
+	w.Header().Set("Content-Type", "application/json")
+	if !delta {
+		w.Header().Set("Turngate-Usage-Delta", "today")
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	// Never hold the ledger lock for compression or a slow consumer. Only
+	// compress aggregate history for a reader that explicitly opted in.
+	b := l.snapshot(delta)
+	if !delta && compress && len(b) >= 4096 {
+		w.Header().Set("Content-Encoding", "gzip")
+		z := gzip.NewWriter(w)
+		z.Write(b)
+		z.Close()
+		return
+	}
+	w.Write(b)
+}
+
 func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfer) string {
 	l.Lock()
 	defer l.Unlock()

@@ -25,10 +25,10 @@ Connector `0.2.7` 支持手机端 Side Panel 和 Pages。手机上可从会话�
 
 `0.2.9` 修复了 OpenCode 重载插件时中断在途请求的问题。首次从旧版升级前，请等正在生成的回复结束。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.12` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.13` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.12
+https://github.com/ChangeHow/turngate.git#v0.2.13
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
@@ -90,6 +90,8 @@ make check
 Turngate 不保存请求、响应、工具参数、附件、请求头或厂商错误正文。宿主的正常会话历史、凭据保险库及厂商自身的数据保留策略各自独立。GPT 请求强制 `store:false`，不接受后台任务或托管会话写入。详见[架构与边界](DESIGN.md)及[三端协议](protocol/README.md)。
 
 # 试用范围
+
+本轮只保留用量和额度查询优化。隔离客户端接入 `deepseek-flash` 时，30 秒内重开概览到数据齐全的中位耗时从 138 降至 15 毫秒。手动刷新或同一进程内有同配对的模型请求结束后会重新查询。详见[查询优化验收](bench/README.md#查询优化验收)、[每个会话的压缩成本](bench/README.md#每个会话的压缩成本)和[双会话尾延迟](bench/README.md#双会话尾延迟)。
 
 已在隔离的 OpenChamber Web 与托管 OpenCode 上完成 `glm-5.4`（国内智谱 Coding Plan）和 `deepseek-flash`（按量 API）的真实 Max 长对话，对齐 14 次调用的输入、输出及缓存。另经公网 Relay 对照三家真实模型：Host 为 Codex 补齐会话头后，`gpt-6.1-terra` 的两次续接均命中 99.47%，三轮流式用量与账本一致。样本和限制见[缓存对照](bench/README.md#公网缓存对照)。
 

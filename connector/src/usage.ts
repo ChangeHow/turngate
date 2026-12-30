@@ -209,17 +209,64 @@ function week(data?: UnknownObject): Week {
   return { days, unsaved: data?.unsaved === true };
 }
 
-// The reader belongs to one authenticated transport. Never share history across keys.
+// OpenCode loads a separate module graph per workspace in the same runtime.
+// Only share invalidations across those copies, never credentials or data.
+const registry = Symbol.for('cc.changehow.turngate.usage.v1');
+type Reader = { scope: string; discard(rejected: boolean): void };
+const readers = (globalThis as { [registry]?: Set<Reader> })[registry] ??= new Set<Reader>();
+
 export function usageReader(
   key: string | null, signal = new AbortController().signal, fetchImpl: Fetch = fetch, targetURL = baseURL,
-  known: () => readonly Vendor[] = () => [], diagnostics?: Diagnostics,
+  known: () => readonly Vendor[] = () => [], diagnostics?: Diagnostics, scope?: string,
 ) {
   const pending = new Map<string, Promise<ResponseData>>();
+  const history = new Map<string, NonNullable<ReturnType<typeof ledger>>>();
+  let revision = 0;
+  function discard(rejected: boolean) {
+    revision++;
+    // A read started before a model finished may not include its usage.
+    // Existing callers can finish, but new ones need a fresh snapshot.
+    pending.clear();
+    if (rejected) history.clear();
+  }
+  if (scope && !signal.aborted) {
+    const reader = { scope, discard };
+    readers.add(reader);
+    signal.addEventListener('abort', () => readers.delete(reader), { once: true });
+  }
+  function invalidate(rejected = false) {
+    discard(rejected);
+    if (scope) for (const peer of readers) {
+      if (peer.scope === scope && peer.discard !== discard) peer.discard(rejected);
+    }
+  }
+  // Only a new panel may reuse a recent reading. Tools, timers, manual
+  // refresh and native Usage always load and replace it, even on failure.
+  function recent(load: () => Promise<ResponseData>, usable: (data: UnknownObject) => boolean) {
+    let last: { data: UnknownObject; at: number; revision: number } | undefined;
+    return async (reuse = false): Promise<ResponseData & { ageMs?: number }> => {
+      const now = Date.now();
+      if (reuse && last?.revision === revision && !signal.aborted) {
+        const ageMs = now - last.at;
+        // The Host can be in another time zone. Avoid crossing a possible
+        // midnight, including zones offset by a quarter hour.
+        if (ageMs >= 0 && ageMs < 30_000 && Math.floor(last.at / 900_000) === Math.floor(now / 900_000)) {
+          return { data: last.data, ageMs };
+        }
+      }
+      last = undefined;
+      const start = revision;
+      const response = await load();
+      if (start === revision && response.data && usable(response.data)) last = { data: response.data, at: now, revision };
+      return response;
+    };
+  }
   function read(path: string): Promise<ResponseData> {
     if (!key) return Promise.resolve({});
     const current = pending.get(path);
     if (current) return current;
     const request = getJSON(path, key, signal, fetchImpl, targetURL).then(response => {
+      if (response.status === 401 || response.status === 403) invalidate(true);
       if (diagnostics && response.data) {
         if (path === '/quota') {
           for (const vendor of vendors) {
@@ -232,12 +279,14 @@ export function usageReader(
         else if (response.data.unsaved === true) diagnostics.add('usage', 'unsaved');
       } else if (response.status === 0) diagnostics?.add(path === '/quota' ? 'quota' : 'usage', 'unavailable');
       return response;
-    }).finally(() => pending.delete(path));
+    }).finally(() => {
+      if (pending.get(path) === request) pending.delete(path);
+    });
     pending.set(path, request);
     return request;
   }
-  const history = new Map<string, NonNullable<ReturnType<typeof ledger>>>();
-  async function snapshot(path: '/usage' | '/week') {
+  async function snapshot(path: '/usage' | '/week'): Promise<ResponseData> {
+    const start = revision;
     const cached = history.get(path);
     let response = await read(cached ? path + '/today' : path);
     let data = response.data;
@@ -246,31 +295,37 @@ export function usageReader(
       if (delta?.today === cached.today && object(delta.days[cached.today])) {
         data = { ...data, days: { ...cached.days, [cached.today]: delta.days[cached.today] } };
       } else if (response.status === 404 || (delta && delta.today !== cached.today)) {
+        if (start !== revision) return {};
         history.delete(path);
         response = await read(path);
         data = response.data;
       } else {
-        if (response.status === 401 || response.status === 403) history.clear();
-        return;
+        return { status: response.status ?? 0 };
       }
     }
     const full = ledger(data);
-    if (full && (path === '/week' || response.incremental || history.has(path))) history.set(path, full);
-    return data;
+    if (start === revision && full && (path === '/week' || response.incremental || history.has(path))) history.set(path, full);
+    return data ? { data } : response;
   }
+  const usage = recent(() => snapshot('/usage'), data => data.unsaved !== true && !!today(data).today);
+  const plans = recent(() => read('/quota'), data => vendors.some(v => Object.keys(quotaWindows(v, data[v], 1)).length > 0));
   return {
-    async week() { return week(await snapshot('/week')); },
-    async activity() {
-      const data = await snapshot('/usage');
-      return { ...activity(data), summary: today(data) };
+    invalidate,
+    async week() { return week((await snapshot('/week')).data); },
+    async activity(reuse = false) {
+      const { data, ageMs } = await usage(reuse);
+      return { ...activity(data), summary: today(data), ...(ageMs !== undefined && { ageMs }) };
     },
-    async today() { return today((await read('/usage')).data); },
-    async quotas() { return quotas(await read('/quota'), known()); },
+    async today() { return today((await usage()).data); },
+    async quotas(reuse = false) {
+      const response = await plans(reuse);
+      return { ...quotas(response, known()), ...(response.ageMs !== undefined && { ageMs: response.ageMs }) };
+    },
     async vendors() {
-      const [quota, daily] = await Promise.all([read('/quota'), read('/usage')]);
+      const [quota, daily] = await Promise.all([plans(), usage()]);
       return project(key, quota, daily, known());
     },
-    async native() { return native(await read('/quota'), !!key); },
+    async native() { return native(await plans(), !!key); },
   };
 }
 

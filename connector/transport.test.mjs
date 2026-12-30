@@ -40,7 +40,7 @@ test('remote pairing rejects a missing or damaged CA; a local key needs no CA', 
   await local.close();
 });
 
-async function fixture(t, handler, gzip = true, adapterKey, codec, diagnostics) {
+async function fixture(t, handler, gzip = true, adapterKey, codec, diagnostics, onModelEnd) {
   const dir = await mkdtemp(join(tmpdir(), 'connector-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cert = join(dir, 'cert.pem');
@@ -53,7 +53,7 @@ async function fixture(t, handler, gzip = true, adapterKey, codec, diagnostics) 
   await once(srv, 'listening');
   const transport = await openTransport({
     ...options, gatewayCA: cert, relayAddress: `127.0.0.1:${srv.address().port}`, gzip,
-  }, key, adapterKey, codec, diagnostics);
+  }, key, adapterKey, codec, diagnostics, onModelEnd);
   t.after(async () => {
     await transport.close();
     srv.closeAllConnections();
@@ -172,10 +172,10 @@ test('distinguish stopping at the final SSE event from HTTP EOF, including durin
   }
 });
 
-test('unloading the adapter retires its port without dropping accepted POSTs', { timeout: 5000 }, async t => {
+test('unloading retires the port and drains accepted POSTs even if panel invalidation fails', { timeout: 5000 }, async t => {
   const waiting = Promise.withResolvers();
   const token = 'ephemeral-loopback-token-01234567890123456789';
-  let calls = 0, streaming;
+  let calls = 0, notifications = 0, streaming;
   const first = 'data: {"type":"response.created"}\n\n';
   const last = 'data: {"type":"response.completed"}\n\n';
   const transport = await fixture(t, (req, res) => {
@@ -185,7 +185,10 @@ test('unloading the adapter retires its port without dropping accepted POSTs', {
       streaming = res;
       res.write(first);
     } else waiting.resolve(res);
-  }, false, token);
+  }, false, token, undefined, undefined, () => {
+    notifications++;
+    throw Error('Synthetic panel failure');
+  });
   const call = () => fetch(transport.baseURL + '/responses', {
     method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}',
   });
@@ -200,6 +203,7 @@ test('unloading the adapter retires its port without dropping accepted POSTs', {
   assert.deepEqual(await result, [first + last, last]);
   await closed;
   assert.equal(calls, 2);
+  assert.equal(notifications, 2);
 });
 
 test('a retiring connection finishes an accepted upload but refuses a pipelined POST', { timeout: 5000 }, async t => {

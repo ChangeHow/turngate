@@ -84,9 +84,9 @@ export interface PageResponses {
   '/status': ModelStatus;
   '/refresh': ModelStatus;
   '/edit': ModelStatus;
-  '/quotas': { quotas: Quota[] };
+  '/quotas': { quotas: Quota[]; ageMs?: number };
   '/today': Today;
-  '/activity': Activity & { summary: Today };
+  '/activity': Activity & { summary: Today; ageMs?: number };
 }
 
 export type PagePath = keyof PageResponses;

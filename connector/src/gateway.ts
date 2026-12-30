@@ -16,6 +16,9 @@ export async function getJSON(
   path: string, key: string, signal: AbortSignal, fetchImpl: Fetch = fetch, targetURL = baseURL,
 ): Promise<{ data?: UnknownObject; status?: number; incremental?: boolean }> {
   try {
+    // Undici 8.9.0 validates a reused socket in an unref'ed immediate.
+    // Keep that turn scheduled even when no other I/O is waking Node.
+    if (process.versions.undici === '8.9.0') setImmediate(() => {});
     const response = await fetchImpl(`${targetURL}${path}`, {
       headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
       redirect: 'error',

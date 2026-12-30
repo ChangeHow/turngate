@@ -189,17 +189,19 @@ function statistics({ today, unsaved }: Today) {
 }
 
 export function setupSummary(request: PageRequest) {
-  const usage = refreshGroup([], 30_000, async () => {
-    const result = await request('/activity').catch(() => null);
+  const usage = refreshGroup([], 30_000, async initial => {
+    const result = await request('/activity', { reuse: initial }).catch(() => null);
     calendar(result ?? { days: null });
     if (result?.summary.today || !values.length) statistics(result?.summary ?? { today: null, unsaved: false });
     else $('plan').textContent = '暂未更新';
+    return result?.ageMs;
   }, true);
-  const quota = refreshGroup([], 300_000, async () => {
-    const result = await request('/quotas').catch(() => null);
+  const quota = refreshGroup([], 300_000, async initial => {
+    const result = await request('/quotas', { reuse: initial }).catch(() => null);
     const failed = !result || result.quotas.length > 0 && result.quotas.every(q => q.status === 'unavailable');
     if (!failed || !$('quotas').childElementCount) limits(result ?? { quotas: [] });
     $('quota-title').textContent = failed ? '厂商额度 · 暂未更新' : '厂商额度';
+    return result?.ageMs;
   }, true);
   return [usage, quota];
 }
