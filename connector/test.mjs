@@ -1260,14 +1260,14 @@ async function modelWorkspaces(t, ...contexts) {
 
 test('unpinned Code Mode tools refresh the picker and retain partial usage without exposing credentials', async t => {
   const { ctx, tools, hooks } = transportContext();
-  const { source, observed } = await modelWorkspaces(t, ctx);
+  const { source, observed, page } = await modelWorkspaces(t, ctx);
   const system = [];
   hooks.find(h => h.name === 'context').fn({ system, sessionID: 'one', model: { providerID: 'turngate', id: 'deepseek-test' } });
-  async function invoke(name) {
+  async function invoke(name, input = {}) {
     const tool = tools.get(name);
     assert.deepEqual(tool.options, { codemode: true, pinned: false });
     assert.ok(system.some(part => part.text.includes(name)));
-    const { content } = await tool.execute({});
+    const { content } = await tool.execute(input);
     assert.ok(!content.includes(key));
     return JSON.parse(content);
   }
@@ -1280,15 +1280,87 @@ test('unpinned Code Mode tools refresh the picker and retain partial usage witho
   const stale = await invoke('turngate_refresh_models');
   assert.ok(stale.warning);
   assert.deepEqual(stale.models, refreshed.models);
+  source['/usage/today'] = { today: usage.today, unsaved: true, days: { [usage.today]: usage.days[usage.today] } };
+  const beforeToday = observed.length;
+  assert.equal((await invoke('turngate_get_today_usage')).today.Calls, 3);
+  assert.deepEqual(observed.slice(beforeToday).map(r => r.url), [`${baseURL}/usage/today`]);
+  const before = observed.length;
+  const plans = await invoke('turngate_get_quotas');
+  assert.equal(plans.available, true);
+  assert.equal(plans.quotas.find(q => q.label === 'GLM').status, 'unavailable');
+  assert.equal(plans.quotas.find(q => q.label === 'DeepSeek').windows.quota_CNY.valueLabel, '10.00 CNY');
+  assert.deepEqual(observed.slice(before).map(r => r.url), [`${baseURL}/quota`]);
+  const quotaReads = observed.filter(r => r.url.endsWith('/quota')).length;
+  assert.equal((await invoke('turngate_get_quotas')).quotas.length, plans.quotas.length);
+  assert.equal(observed.filter(r => r.url.endsWith('/quota')).length, quotaReads);
   source['/usage'] = { ...usage, unsaved: true };
   const daily = await invoke('turngate_get_usage');
   assert.equal(daily.today.Calls, 3);
   assert.equal(daily.unsaved, true);
-  assert.equal(daily.quotas.find(q => q.label === 'GLM').status, 'unavailable');
+  assert.deepEqual(daily.quotas, plans.quotas);
+  const calendar = await invoke('turngate_get_daily_activity');
+  assert.equal(calendar.items.length, 7);
+  assert.equal(calendar.items.at(-1).known, false);
+  assert.deepEqual(calendar.items[0], { date: usage.today, value: 3, known: true, tokens: 120, measured: 2 });
+  assert.deepEqual(calendar.summary.today, daily.today);
+  assert.equal(calendar.summary.unsaved, true);
+  const calendarNext = await invoke('turngate_get_daily_activity', { offset: calendar.page.nextOffset, limit: 2 });
+  assert.equal(calendarNext.items.length, 2);
+  assert.ok(calendarNext.items[0].date < calendar.items.at(-1).date);
+  assert.equal(calendarNext.page.nextOffset, 9);
+
+  const dates = calendar.items.toReversed().map(day => day.date);
+  source['/week'] = { today: usage.today, days: Object.fromEntries(dates.map(date => [date, {}])) };
+  source['/week'].days[usage.today] = { gpt: { ...usage.days[usage.today].gpt, TPS: 42, QPM: 2, TTFT: 300 } };
+  const weekly = await invoke('turngate_get_weekly_usage', { limit: 1 });
+  assert.equal(weekly.items[0].date, usage.today);
+  assert.equal(weekly.page.total, 7);
+  assert.deepEqual(weekly.items[0].vendors.gpt, { tokens: 120, metrics: [30, 42, 2, 300] });
+
+  source['/tools'] = { unsaved: true, tools: dates.map(date => ({
+    date, requests: 2, complete: 1, partial: 0, unavailable: 0, unsupported: 0, pending: 0, untracked: 1,
+    withTools: 1, multiple: 0, calls: { skill: 1 }, skills: { 'test-skill': 1 }, models: { 'gpt-test': 1 },
+  })) };
+  const [agent, panel] = await Promise.all([invoke('turngate_get_activity'), page('/tools')]);
+  assert.equal(agent.breakdown, 'coverage');
+  assert.equal(agent.items[0].requests, panel.tools.at(-1).requests);
+  assert.equal(agent.items[0].skills, undefined);
+  assert.equal(agent.unsaved, panel.unsaved);
+  const skills = await invoke('turngate_get_activity', { breakdown: 'skills', offset: 6, limit: 1 });
+  assert.deepEqual(skills.items, [{ date: dates[0], name: 'test-skill', count: 1 }]);
+  assert.equal(skills.page.nextOffset, null);
+
+  source['/usage/today'] = new Error(key);
   source['/usage'] = new Error(key);
   const partial = await invoke('turngate_get_usage');
   assert.equal(partial.today, null);
   assert.deepEqual(partial.quotas, daily.quotas);
+  assert.equal((await invoke('turngate_get_daily_activity')).items, null);
+  source['/week/today'] = new Response(key, { status: 403 });
+  assert.equal((await invoke('turngate_get_weekly_usage')).items, null);
+  source['/tools'] = new Response(key, { status: 404 });
+  assert.equal((await invoke('turngate_get_activity')).items, null);
+  source['/quota'] = new Error(key);
+  assert.equal((await invoke('turngate_get_quotas', { fresh: true })).available, false);
+  source['/quota'] = {};
+  assert.deepEqual(await invoke('turngate_get_quotas'), { available: true, quotas: [] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const vendor = Promise.withResolvers();
+  source['/quota'] = new Response(new ReadableStream({
+    async start(controller) {
+      await vendor.promise;
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(quota)));
+      controller.close();
+    },
+  }));
+  const beforeSlow = observed.length;
+  const pending = invoke('turngate_get_quotas');
+  t.mock.timers.tick(1500);
+  assert.deepEqual(await pending, { available: false, quotas: [], pending: true });
+  const fresh = invoke('turngate_get_quotas', { fresh: true });
+  vendor.resolve();
+  assert.deepEqual((await fresh).quotas, plans.quotas);
+  assert.deepEqual(observed.slice(beforeSlow).map(r => r.url), [`${baseURL}/quota`]);
   assert.ok(observed.every(r => r.url.startsWith(baseURL) && !r.options.body));
 });
 
@@ -1563,7 +1635,9 @@ test('initialization failure closes the transport and incomplete remote options 
     assert.equal(incomplete.transforms.length, 0);
     const missing = transportContext({ apiKey: key });
     const close = await plugin.setup(missing.ctx);
-    assert.deepEqual(JSON.parse((await missing.tools.get('turngate_get_usage').execute({})).content), { error: 'not_configured' });
+    for (const tool of missing.tools.values()) {
+      assert.deepEqual(JSON.parse((await tool.execute({})).content), { error: 'not_configured' });
+    }
     await close();
     const invalidKey = transportContext({ apiKey: 'short' });
     const cleanup = await plugin.setup(invalidKey.ctx, async () => { assert.fail('An invalid key must not open a transport'); });

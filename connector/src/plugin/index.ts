@@ -8,13 +8,14 @@ import { Diagnostics } from '../diagnostics.js';
 import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
 import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
-import { toolReport, usageReader } from '../usage.js';
+import { usageReader } from '../usage.js';
 import { delegation } from './delegation.js';
 import { openChamberStateFor } from './scope.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
 import { catalogCache } from './cache.js';
 import { edit, load, type Preferences } from './preferences.js';
+import { activityProperties, agentActivity, pageProperties, paginate } from './reports.js';
 import type { Close, DisplayModel, ModelStatus, PluginContext, Registration, UnknownObject } from '../contracts.js';
 
 export async function setup(ctx: PluginContext, connectTransport: typeof openTransport = openTransport): Promise<Close> {
@@ -220,17 +221,31 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     const instance = dir ? openChamberStateFor(dir) : undefined;
     const delegates = delegation(ctx);
     if (key && ctx.tool.hook) track(await ctx.tool.hook('execute.before', delegates.before));
+    async function queryQuotas(input?: UnknownObject) {
+      if (input?.fresh === true) return usage.quotas();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          usage.quotas(true),
+          new Promise<{ available: false; quotas: []; pending: true }>(resolve => {
+            timer = setTimeout(() => resolve({ available: false, quotas: [], pending: true }), 1500);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     track(await ctx.tool.transform(editor => {
-      function add(name: string, description: string, read: () => Promise<unknown>) {
+      function add(name: string, description: string, read: (input?: UnknownObject) => Promise<unknown>, properties: UnknownObject = {}) {
         editor.add({
           name, description,
           options: { codemode: true, pinned: false },
-          input: { type: 'object', properties: {}, additionalProperties: false },
-          async execute() {
+          input: { type: 'object', properties, additionalProperties: false },
+          async execute(input) {
             if (!key) return { content: JSON.stringify({ error: 'not_configured' }) };
             try {
               if (signal.aborted) throw Error('Closed');
-              return { content: JSON.stringify(await read()) };
+              return { content: JSON.stringify(await read(object(input))) };
             } catch {
               return { content: JSON.stringify({ error: 'unavailable' }) };
             }
@@ -239,15 +254,43 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
       }
       add('turngate_refresh_models', 'Refresh this workspace’s Turngate model picker. Returns JSON with connected, models and any cache warning.',
         () => run('/refresh'));
-      add('turngate_get_usage', 'Read Turngate Host daily totals, unsaved flag and vendor quotas as JSON. Null today means unavailable.', async () => {
-        const [daily, plans] = await Promise.all([usage.today(), usage.quotas()]);
-        return { ...daily, ...plans };
+      add('turngate_get_usage', 'Read both Turngate daily totals and vendor quotas. For totals alone use turngate_get_today_usage. '
+        + 'Null today means unavailable; quotaPending means the quota query is still running.', async () => {
+        const [daily, plans] = await Promise.all([usage.todayOnly(), queryQuotas()]);
+        return { ...daily, quotas: plans.quotas, ...('pending' in plans && { quotaPending: true }) };
       });
+      add('turngate_get_today_usage', 'Read today’s Turngate Host call and token totals without querying vendor quotas or modern Host history. '
+        + 'Null today means unavailable.', () => usage.todayOnly());
+      add('turngate_get_weekly_usage', 'Read seven days of Turngate Host usage by date and vendor: measured tokens and metrics '
+        + 'in order [cache hit %, output tokens/sec, peak completions/min, median first-text latency in ms]. Pages are newest first; '
+        + 'use page.nextOffset. Null items means unavailable.',
+        async input => {
+          const { days, unsaved } = await usage.week();
+          return { ...paginate(days?.toReversed() ?? null, input), unsaved };
+        }, pageProperties);
+      add('turngate_get_quotas', 'Read Turngate vendor quotas without loading usage: used percentages, reset times (Unix ms), '
+        + 'balances and per-vendor availability. By default, reuse a recent snapshot or wait up to 1.5 seconds; pending means '
+        + 'the shared quota read is still running. Pass fresh: true only when a live result is worth waiting for.',
+        queryQuotas, {
+          fresh: { type: 'boolean', description: 'Wait for a live quota read instead of using the fast default.' },
+        });
+      add('turngate_get_daily_activity', 'Read the Turngate daily call calendar (up to 53 weeks, all devices) and today’s totals. '
+        + 'Pages are newest first; use page.nextOffset. Days marked unknown are not zero.',
+        async input => {
+          const { days, summary, ageMs } = await usage.activity(true);
+          return { ...paginate(days?.toReversed() ?? null, input), summary, ageMs };
+        }, pageProperties);
+      add('turngate_get_activity', 'Read seven days of Turngate Agent activity across all devices. Default breakdown is daily coverage; '
+        + 'choose tools, models or skills for paginated counts from fully tracked requests. Pages are newest first; use page.nextOffset. '
+        + 'Null items means unavailable.', async input => agentActivity(await usage.tools(), input), activityProperties);
     }));
     track(await ctx.session.hook('context', event => {
       event.system.push({ type: 'text', text:
-        'For Turngate, refresh models with turngate_refresh_models or read today’s usage and quotas with turngate_get_usage. '
-        + 'Both take {} and return JSON. In Code Mode search for the unpinned tool by name before calling it. '
+        'For Turngate, use turngate_refresh_models for the picker, turngate_get_today_usage for today without waiting for vendors, '
+        + 'turngate_get_weekly_usage for seven-day usage, turngate_get_quotas for vendor quotas, '
+        + 'turngate_get_daily_activity for the daily call calendar, or turngate_get_activity for Agent tool and Skill activity. '
+        + 'They return JSON. For history and activity, use page.nextOffset to request another page only if needed. '
+        + 'Use turngate_get_usage only when both today and quotas are needed. In Code Mode search for the unpinned tool by name. '
         + 'Report stale models, unsaved totals and missing data explicitly; unavailable usage is not zero.' });
       const guidance = key && delegates.context(event.sessionID, event.model);
       if (guidance) event.system.push({ type: 'text', text: guidance });
@@ -272,11 +315,11 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         }
         if (path === '/activity') return { ...await usage.activity(body?.reuse === true), scope };
         if (path === '/week') return { ...await usage.week(), scope };
-        if (path === '/tools') {
-          const data = key ? (await getJSON('/tools', key, signal, fetch, targetURL)).data : undefined;
-          return { ...toolReport(data), scope };
+        if (path === '/tools') return { ...await usage.tools(), scope };
+        if (path === '/quotas') {
+          const { quotas, ageMs } = await usage.quotas(body?.reuse === true);
+          return { quotas, ...(ageMs !== undefined && { ageMs }), scope };
         }
-        if (path === '/quotas') return { ...await usage.quotas(body?.reuse === true), scope };
         if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {

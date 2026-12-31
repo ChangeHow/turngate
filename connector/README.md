@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.16` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.17` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.16
+https://github.com/ChangeHow/turngate.git#v0.2.17
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -42,10 +42,17 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 # Agent 工具
 
-从 `v0.2.8` 起，可直接说「刷新 Turngate 模型」或「查一下 Turngate 今天用了多少，还剩多少额度」。两个工具均接收 `{}`，返回 JSON，支持 Code Mode，默认不固定。启用 Code Mode 时先按名称搜索。
+可直接说「查一下 Turngate 本周用了多少」「还剩多少额度」或「最近用了哪些 Skill」。工具支持 Code Mode，默认不固定；按名称搜索即可。结果是 JSON，可先解析再挑选需要的字段。
+
+历史查询返回 `{items, page}`，从最新日期开始，默认 7 条、最多 30 条。需要继续时，把 `page.nextOffset` 作为下次的 `offset`；`nextOffset: null` 表示没有下一页，`items: null` 表示数据不可用。支持用 `limit` 缩小单页。
 
 - `turngate_refresh_models` 刷新当前工作区的模型列表。若使用缓存，请留意 `warning`。
-- `turngate_get_usage` 返回 Host 当日汇总、未落盘标记和各厂商额度。`today: null` 表示暂时无法读取。
+- `turngate_get_today_usage` 只查询 Host 当日汇总和未落盘标记，不等待厂商额度。支持当日接口的 Host 不需要传输历史账本；旧 Host 在当日接口返回 404 时才回退。`today: null` 表示暂时无法读取。
+- `turngate_get_usage` 保留合并查询，适合同时需要当日汇总和各厂商额度时。`quotaPending: true` 表示先返回当日汇总，额度还在查询。
+- `turngate_get_weekly_usage` 返回最近七个 Host 自然日的用量，按厂商列出已计量 Token 和四项指标：缓存命中率（%）、输出速度（Token/秒）、每分钟完成调用峰值、首段正文等待时间中位数（毫秒）。
+- `turngate_get_quotas` 单独查询厂商额度，包含已用百分比、重置时间（Unix 毫秒）、余额及各厂商状态。有近期快照时返回 `ageMs`，否则默认最多等 1.5 秒；`pending: true` 表示查询仍在进行，可稍后再读。传 `{fresh: true}` 可等待实时结果。`available: false` 表示 Host 额度快照未读到。
+- `turngate_get_daily_activity` 返回侧栏同款调用日历（最多 53 周）及当日汇总。`known: false` 表示该日缺数据，不能当作零调用。
+- `turngate_get_activity` 返回所有设备近七天的 Agent 活动。默认返回按日的采集覆盖；传 `breakdown: "tools"`、`"models"` 或 `"skills"` 可分页查询对应的分类计数。
 
 ## 子代理和新会话
 
@@ -64,7 +71,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 默认打开「概览」。顶部刷新按钮只更新当前 Tab，概览刷新包含模型目录。首次切入其他 Tab 时读取数据，切回时复用缓存。可见时每 30 秒刷新统计，每 5 分钟刷新额度，隐藏时暂停。七日用量和 Agent 活动刷新失败时保留上次结果，可点提示中的「重试」。
 
-当前源码版在同一工作区重新打开概览时，可复用 30 秒内的统计和额度。下一次自动刷新会扣除读数已有的时间。同一 OpenCode 进程内，使用相同配对的任一工作区结束模型请求或收到网关拒绝访问的响应后，重新打开概览会再查。其他设备或进程的调用可能稍后显示。点顶部刷新可立即向 Host 查询，原生 Usage 和 Agent 工具也直接查询。
+当前源码版在同一工作区重新打开概览时，可复用 30 秒内的统计和额度。下一次自动刷新会扣除读数已有的时间。同一 OpenCode 进程内，使用相同配对的任一工作区结束模型请求或收到网关拒绝访问的响应后，重新打开概览会再查。其他设备或进程的调用可能稍后显示。点顶部刷新和打开原生 Usage 可直接向 Host 查询；Agent 的调用日历和额度查询可复用近期读数。
 
 - **每日调用**：按 Host 日期展示。窄屏点选最近 21 天的格子查看当天调用和 Token，宽屏显示近 53 周。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。当天有调用但全部缺少用量时显示「Token 未计量」。
 - **七日用量**：点柱选日，在图下切换厂商，查看缓存命中率、输出速度、每分钟完成调用峰值和首段正文等待时间中位数。仅统计已计量的 Token。旧 Host 缺少七日接口时显示不可用；没有采集到的性能指标显示「—」。
@@ -117,7 +124,7 @@ Host 的 `GET /v1/models` 统一返回模型 ID、厂商和原生协议路径。
 - 模型发现和 Usage 读取 `GET /v1/models`、`GET /v1/quota`、`GET /v1/usage`。模型请求走 `POST /v1/responses` 或 `POST /v1/chat/completions`。Connector 不直接访问厂商，禁止重定向和模型 POST 重试。
 - `/v1/quota` 使用统一结构：每个厂商为 `{status, windows}`，`status` 是 `ok`、`unsupported` 或 `unavailable`；窗口使用 `name`、可选 `usedPercent`、可选毫秒 `resetAt`、可选字符串 `balance`。窗口名不限于 `5h`、`weekly` 或货币名。
 - `/v1/usage` 使用 Host 的 `{today, unsaved, days}` 和大写 `Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached`、`Bytes`。日历和今日汇总包含所有设备的调用。
-- 每日调用、今日统计和工具共用 `/v1/usage`，七日用量使用 `/v1/week`。较大的历史账本可通过 gzip 传输。支持[增量读取](../protocol/README.md#账本读取)时，同一插件实例只更新当天，跨日重读。额度和模型目录独立读取，同一插件实例合并进行中的同类统计请求。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
+- 调用日历读取 `/v1/usage`，Agent 的当日汇总优先读取 `/v1/usage/today`，七日用量使用 `/v1/week`，Agent 活动使用 `/v1/tools`。较大的历史账本可通过 gzip 传输。支持[增量读取](../protocol/README.md#账本读取)时，同一插件实例只更新当天，跨日重读。额度和模型目录独立读取，同一插件实例合并进行中的同类统计请求。原生 SDK 最多接受 32 个窗口；超出时为每家有数据的厂商至少保留一行，并标注截断。
 - 配对密钥只通过 OpenChamber 的 secret option 交付给插件。不要把它填进 OpenCode 的 Provider settings、原生 integration key 或明文配置。原生适配器使用随机环境变量引用临时令牌，令牌仅允许该实例的模型 POST，不能读取用量或访问 Host。Shell 创建钩子移除这些临时变量，卸载时插件清除自己的变量。
 - 扩展不保存用量、提示词、输出、工具参数或上游错误。宿主数据目录内的扩展登记只含私有 IPC socket 的位置，`models.json` 只含模型偏好，均使用 `0600` 权限。
 
@@ -144,7 +151,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.16 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.17 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

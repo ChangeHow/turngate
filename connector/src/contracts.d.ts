@@ -181,8 +181,8 @@ export interface PluginContext {
       name: string;
       description: string;
       options: { codemode: true; pinned: false };
-      input: { type: 'object'; properties: Record<string, never>; additionalProperties: false };
-      execute(): Promise<{ content: string }>;
+      input: { type: 'object'; properties: UnknownObject; additionalProperties: false };
+      execute(input: unknown): Promise<{ content: string }>;
     }): void }) => void): Promise<Registration | void>;
   };
   options?: Record<string, unknown>;

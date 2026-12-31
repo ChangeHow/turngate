@@ -317,7 +317,7 @@ export function usageReader(
             if (plan.status === 'unavailable' || plan.status === 'unsupported') diagnostics.add(vendor, plan.status);
             else diagnostics.add(vendor, Object.keys(quotaWindows(vendor, plan)).length ? 'ok' : 'invalid');
           }
-        } else if (!ledger(response.data)) diagnostics.add('usage', 'invalid');
+        } else if (path !== '/tools' && !ledger(response.data)) diagnostics.add('usage', 'invalid');
         else if (response.data.unsaved === true) diagnostics.add('usage', 'unsaved');
       } else if (response.status === 0) diagnostics?.add(path === '/quota' ? 'quota' : 'usage', 'unavailable');
       return response;
@@ -354,14 +354,21 @@ export function usageReader(
   return {
     invalidate,
     async week() { return week((await snapshot('/week')).data); },
+    async tools() { return toolReport((await read('/tools')).data); },
     async activity(reuse = false) {
       const { data, ageMs } = await usage(reuse);
       return { ...activity(data), summary: today(data), ...(ageMs !== undefined && { ageMs }) };
     },
     async today() { return today((await usage()).data); },
+    async todayOnly() {
+      const response = await read('/usage/today');
+      if (response.status === 404 && !signal.aborted) return today((await usage()).data);
+      const day = ledger(response.data);
+      return today(day && object(day.days[day.today]) ? response.data : undefined);
+    },
     async quotas(reuse = false) {
       const response = await plans(reuse);
-      return { ...quotas(response, known()), ...(response.ageMs !== undefined && { ageMs: response.ageMs }) };
+      return { ...quotas(response, known()), available: !!response.data, ...(response.ageMs !== undefined && { ageMs: response.ageMs }) };
     },
     async vendors() {
       const [quota, daily] = await Promise.all([plans(), usage()]);

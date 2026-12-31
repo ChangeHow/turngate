@@ -52,6 +52,11 @@ try {
     await measure(name, () => fresh(request).activity(), data => assert.deepEqual(data, expected));
   }
   const checkToday = data => assert.deepEqual(data, expected.summary);
+  await measure('today-only-cold', () => fresh().todayOnly(), checkToday);
+  await measure('weekly-cold', () => fresh().week(), data => assert.equal(data.days.length, 7));
+  await measure('agent-activity', reader.tools, data => assert.equal(data.tools.length, 7));
+  await measure('quota-live', reader.quotas, data => assert.deepEqual(data.quotas, plans.quotas));
+  await measure('quota-reuse', () => reader.quotas(true), data => assert.deepEqual(data.quotas, plans.quotas));
   await measure('today', reader.today, checkToday);
   // Exercise reuse after the event loop goes idle, outside the timed read.
   await measure('today-after-idle', reader.today, checkToday, 25);
