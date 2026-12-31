@@ -10,11 +10,13 @@ import { baseURL, gatewayKey } from './gateway.js';
 
 const maxCallMs = 15 * 60 * 1000 + 30_000;
 const reads = new Map<string, 'loopback' | 'models' | 'usage' | 'quota'>([
-  ['/v1/week', 'usage'], ['/v1/week/today', 'usage'], ['/v1/tools', 'usage'],
+  ['/v1/week', 'usage'], ['/v1/week/today', 'usage'], ['/v1/week/chart', 'usage'], ['/v1/tools', 'usage'],
   ['/v1/usage/today', 'usage'],
   ['/health', 'loopback'], ['/v1/models', 'models'], ['/v1/usage', 'usage'], ['/v1/quota', 'quota'],
 ]);
 const writes = new Map<string, 'responses' | 'chat'>([['/v1/responses', 'responses'], ['/v1/chat/completions', 'chat']]);
+const dayModels = /^\/v1\/week\/models\?date=\d{4}-\d{2}-\d{2}&vendor=(gpt|glm|deepseek)$/;
+const dayVendor = /^\/v1\/week\/vendor\?date=\d{4}-\d{2}-\d{2}&vendor=(gpt|glm|deepseek)&hours=(6|24)$/;
 
 export interface Transport {
   baseURL: string;
@@ -160,7 +162,8 @@ export async function openTransport(
       return fail(res, 401);
     }
     const path = req.url ?? '';
-    const scope = post ? writes.get(path) : req.method === 'GET' && reads.get(path);
+    const scope = post ? writes.get(path) : req.method === 'GET' &&
+      (reads.get(path) ?? (dayModels.test(path) || dayVendor.test(path) ? 'usage' : undefined));
     if (!scope) {
       diagnostics?.add('loopback', 'http', 404);
       return fail(res, 404);

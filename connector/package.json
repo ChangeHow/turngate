@@ -1,6 +1,6 @@
 {
   "name": "turngate-connector",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "private": true,
   "type": "module",
   "description": "Models, usage and quotas for your Turngate gateway",

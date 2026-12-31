@@ -533,6 +533,26 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.deepEqual(projected.deepseek, deepseek);
   assert.deepEqual(reads, ['/week', '/week/today', '/week/today', '/usage', '/usage/today', '/usage/today', '/quota']);
   assert.equal((await get(c.baseURL, '/week', 'invalid')).status, 401);
+  const chart = await reader.chart();
+  assert.equal(chart.separate, true);
+  const date = chart.days.at(-1).date;
+  assert.deepEqual(chart.days.at(-1).vendors.deepseek, { tokens: 24690 + 558, metrics: [] });
+  const [day, modelDay] = await Promise.all([
+    reader.dayVendor(date, 'deepseek', 6), reader.dayModels(date, 'deepseek'),
+  ]);
+  assert.equal(day.tokens, 24690 + 558);
+  assert.ok(day.medianQPM >= 1);
+  assert.equal(day.buckets.length, 24);
+  assert.ok(day.buckets.some(bucket => bucket.metrics.every(metric => metric === null)));
+  assert.equal(modelDay.items.length, 1);
+  assert.equal(modelDay.items[0].id, 'fixture-deepseek');
+  assert.equal(modelDay.items[0].tokens, day.tokens);
+  const localDay = await usageReader(c.key, signal, fetch, `${c.local}/v1`).dayModels(date, 'deepseek');
+  assert.deepEqual(localDay, modelDay);
+  assert.deepEqual(reads.slice(-3), ['/week/chart', `/week/vendor?date=${date}&vendor=deepseek&hours=6`,
+    `/week/models?date=${date}&vendor=deepseek`]);
+  assert.equal((await get(`${c.local}/v1`, `/week/vendor?date=${date}&vendor=deepseek&hours=12`, c.key)).status, 400);
+  assert.equal((await get(c.baseURL, `/week/models?date=${date}&vendor=deepseek`, 'invalid')).status, 401);
   const { days, unsaved } = await usage(c);
   assert.equal(unsaved, false);
   assert.deepEqual(total(days, 'gpt'), {

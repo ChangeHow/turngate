@@ -13,6 +13,7 @@ function outcome(result: Awaited<ReturnType<typeof call>>): Outcome {
   }
   if ('tools' in result) return !result.tools ? 'unavailable' : result.unsaved ? 'unsaved' : 'ok';
   if ('days' in result) return result.days ? 'ok' : 'unavailable';
+  if ('report' in result) return !result.report ? 'unavailable' : result.report.unsaved ? 'unsaved' : 'ok';
   if ('today' in result) return !result.today ? 'unavailable' : result.unsaved ? 'unsaved' : 'ok';
   if ('quotas' in result) {
     const { quotas } = result;
@@ -28,7 +29,8 @@ export function startService(env: NodeJS.ProcessEnv = process.env): Server {
   if (!dir || !token || !/^\d+$/.test(port ?? '')) throw Error('Launch through OpenChamber');
   const log = new Diagnostics(dir);
   const actions = { '/quota': 'native', '/status': 'status', '/edit': 'edit', '/refresh': 'refresh',
-    '/quotas': 'quotas', '/activity': 'activity', '/today': 'today', '/week': 'usage', '/tools': 'activity' } as const;
+    '/quotas': 'quotas', '/activity': 'activity', '/today': 'today', '/week': 'usage',
+    '/week/vendor': 'usage', '/week/models': 'usage', '/tools': 'activity' } as const;
   const service = server(req => req.headers.authorization === `Bearer ${token}`, async (input, path) => {
     const start = performance.now();
     const action = actions[path];
@@ -40,6 +42,8 @@ export function startService(env: NodeJS.ProcessEnv = process.env): Server {
         data = { id, name, context, hidden };
       } else if ((path === '/activity' || path === '/quotas') && body?.reuse === true) {
         data = { reuse: true };
+      } else if (path === '/week/vendor' || path === '/week/models') {
+        data = { date: body?.date, vendor: body?.vendor, hours: body?.hours };
       } else if (path === '/quota') {
         if (body?.v !== 1 || body.method !== 'usage.read' || body.provider !== quotaProvider) {
           log.add(action, 'invalid');

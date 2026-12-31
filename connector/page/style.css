@@ -143,8 +143,9 @@ footer { margin-top: 12px; font-size: 13px }
   font-size: 13px; color: var(--oc-muted); white-space: nowrap;
 }
 .tabs button:is([aria-selected=true],[aria-pressed=true]) { font-weight: 600; color: var(--oc-primary); box-shadow: inset 0 -2px var(--oc-primary) }
-.tabs.vendors { justify-content: space-between; gap: 6px }
+.tabs.vendors { justify-content: flex-start; gap: 14px; flex-wrap: wrap }
 .vendors button { font-size: 12px }
+#week .vendors i { margin-right: 8px }
 .tabs.vendors button[aria-selected=true] { color: var(--oc-fg) }
 :root { --chart-lightness: 55% }
 [data-oc-theme="dark"] { --chart-lightness: 43% }
@@ -168,6 +169,37 @@ footer { margin-top: 12px; font-size: 13px }
 .bento .quota { padding: 11px 12px }
 .bento .windows { display: block; margin: 3px 0 8px }
 .bento svg { display: block; width: 100%; max-height: 84px }
+.daily-indicators .windows { margin-bottom: 0 }
+.timeseries { padding: 0 12px 9px }
+.trend-controls { gap: 0 12px }
+.trend-controls .tabs { border: 0 }
+.tabs.trend-options { justify-content: flex-start; gap: 4px 12px; flex-wrap: wrap }
+.tabs.trend-options button { min-height: 34px; font-size: 12px }
+.timeseries .trend-controls { border-bottom: 1px solid var(--oc-border) }
+.trend-plot { position: relative; margin-top: 9px; cursor: crosshair }
+.trend-plot svg { display: block; width: 100%; height: 82px }
+.trend-gap { fill: var(--oc-muted); opacity: .14 }
+.trend-axis { margin-top: 4px }
+.trend-gap-key { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--oc-muted); opacity: .45 }
+.trend-tooltip {
+  position: absolute; top: 1px; transform: translateX(-50%); pointer-events: none;
+  display: grid; justify-items: start; padding: 4px 8px; white-space: nowrap;
+  border: 1px solid var(--oc-border); border-radius: 6px;
+  background: var(--oc-elevated); color: var(--oc-fg);
+}
+.model-usage { container-type: inline-size; margin-top: 24px; padding-top: 12px; border-top: 1px solid var(--oc-border) }
+.model-usage ul { list-style: none; margin: 0; padding: 0 }
+.model-usage li { padding: 9px 0; border-bottom: 1px solid var(--oc-border) }
+.model-usage strong { overflow-wrap: anywhere; font-weight: 600 }
+.model-usage dl { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; margin: 5px 0 0; font-size: 12px }
+.model-usage dt { color: var(--oc-muted) }
+.model-usage dd { margin: 0; font-weight: 600 }
+.skeleton .model-usage dd .placeholder, .model-usage.skeleton dd .placeholder { width: 50% }
+.skeleton .skeleton-plot { width: 100%; height: 82px; margin: 9px 0 19px }
+.model-skeleton-page { max-height: clamp(225px, 45svh, 420px); overflow: clip; mask-image: linear-gradient(#000 95%, transparent) }
+@container (max-width: 320px) {
+  .model-usage dl { grid-template-columns: repeat(2,minmax(0,1fr)) }
+}
 .notice { display: flex; align-items: center; justify-content: space-between; background: var(--oc-subtle); padding: 0 10px; border-radius: 6px; margin-top: 8px }
 .notice button { font-size: 12px; color: var(--oc-primary); min-height: 34px }
 #export:hover { background: #303136 }

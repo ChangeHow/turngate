@@ -171,7 +171,8 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 	path := req.URL.Path
 	if req.Method == "GET" {
 		switch path {
-		case "/v1/usage", "/v1/usage/today", "/v1/tools", "/v1/week", "/v1/week/today":
+		case "/v1/usage", "/v1/usage/today", "/v1/tools", "/v1/week", "/v1/week/today",
+			"/v1/week/chart", "/v1/week/vendor", "/v1/week/models":
 			if !g.stats.catchUp(req.Context()) {
 				return
 			}
@@ -208,6 +209,10 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 			if week := g.stats.week(req.Context(), time.Now(), path == "/v1/week/today"); week != nil {
 				jsonOut(w, week)
 			}
+		case "/v1/week/chart":
+			jsonOut(w, g.stats.weekChart(time.Now()))
+		case "/v1/week/vendor", "/v1/week/models":
+			g.stats.serveDayReport(w, req, time.Now(), path == "/v1/week/models")
 		case "/health":
 			jsonOut(w, map[string]bool{"ok": true})
 		default:

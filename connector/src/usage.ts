@@ -1,6 +1,7 @@
 import { baseURL, getJSON, object, vendors } from './gateway.js';
 import type { Diagnostics } from './diagnostics.js';
-import type { Activity, DayTotals, Fetch, Quota, Today, ToolDay, Tools, UnknownObject, UsageResult, UsageWindow, Vendor, Week } from './contracts.js';
+import type { Activity, DayTotals, Fetch, ModelReport, Quota, Today, ToolDay, Tools, UnknownObject,
+  UsageResult, UsageWindow, Vendor, VendorReport, Week } from './contracts.js';
 
 const labels = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
 const maxWindows = 32;
@@ -251,6 +252,72 @@ function week(data?: UnknownObject): Week {
   return { days, unsaved: data?.unsaved === true };
 }
 
+function weekChart(data?: UnknownObject): Week {
+  const report = ledger(data);
+  const missing = { days: null, unsaved: false, separate: true } as const;
+  if (!report) return missing;
+  const days: NonNullable<Week['days']> = [];
+  for (let i = 6; i >= 0; i--) {
+    const date = new Date(report.end - i * 86_400_000).toISOString().slice(0, 10);
+    const values = object(report.days[date]);
+    if (!values) return missing;
+    const samples: NonNullable<Week['days']>[number]['vendors'] = {};
+    for (const vendor of vendors) {
+      if (!Object.hasOwn(values, vendor)) continue;
+      const tokens = values[vendor];
+      if (tokens !== null && !count(tokens)) return missing;
+      samples[vendor] = { tokens, metrics: [] };
+    }
+    days.push({ date, vendors: samples });
+  }
+  return { days, unsaved: data?.unsaved === true, separate: true };
+}
+
+function metrics(value: unknown): (number | null)[] | undefined {
+  if (!Array.isArray(value) || value.length !== 4) return;
+  const fields: unknown[] = value;
+  if (fields.every((n): n is number | null => n === null || (typeof n === 'number' && Number.isFinite(n) && n >= 0))) return fields;
+}
+
+function vendorReport(data: UnknownObject | undefined, hours: number): VendorReport | null {
+  if (!data || (data.tokens !== null && !count(data.tokens)) ||
+      (data.medianQPM !== null && (typeof data.medianQPM !== 'number' || !Number.isFinite(data.medianQPM) || data.medianQPM < 0)) ||
+      !Array.isArray(data.buckets) || data.buckets.length !== hours * 4) return null;
+  const totals = metrics(data.metrics);
+  if (!totals) return null;
+  const buckets: VendorReport['buckets'] = [];
+  let last: number | undefined;
+  for (const value of data.buckets as unknown[]) {
+    const row = object(value);
+    if (typeof row?.start !== 'string' || typeof row.end !== 'string') return null;
+    const start = Date.parse(row.start);
+    const end = Date.parse(row.end);
+    const fields = metrics(row.metrics);
+    if (end - start !== 900_000 || (last !== undefined && last !== start) || !fields) return null;
+    last = end;
+    buckets.push({ start: row.start, end: row.end, metrics: fields });
+  }
+  return { tokens: data.tokens, metrics: totals, medianQPM: data.medianQPM, buckets, unsaved: data.unsaved === true };
+}
+
+function modelReport(data?: UnknownObject): ModelReport | null {
+  if (!data || !Array.isArray(data.items) || (data.unattributed !== null && !count(data.unattributed))) return null;
+  const items: ModelReport['items'] = [];
+  for (const value of data.items as unknown[]) {
+    const row = object(value);
+    const values = metrics(row?.metrics);
+    if (typeof row?.id !== 'string' || !/^[\w./:-]{1,128}$/.test(row.id) || !count(row.tokens) || row.tokens === 0 || !values) return null;
+    items.push({ id: row.id, tokens: row.tokens, metrics: values });
+  }
+  items.sort((a, b) => b.tokens - a.tokens || a.id.localeCompare(b.id));
+  return { items, unattributed: data.unattributed, unsaved: data.unsaved === true };
+}
+
+function reportQuery(date: unknown, vendor: unknown) {
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+      vendors.some(known => known === vendor)) return `date=${date}&vendor=${String(vendor)}`;
+}
+
 function weeklyModelCache(data?: UnknownObject) {
   const report = ledger(data);
   const unsaved = data?.unsaved === true;
@@ -351,7 +418,8 @@ export function usageReader(
             if (plan.status === 'unavailable' || plan.status === 'unsupported') diagnostics.add(vendor, plan.status);
             else diagnostics.add(vendor, Object.keys(quotaWindows(vendor, plan)).length ? 'ok' : 'invalid');
           }
-        } else if (path !== '/tools' && !ledger(response.data)) diagnostics.add('usage', 'invalid');
+        } else if (path !== '/tools' && !path.startsWith('/week/vendor?') && !path.startsWith('/week/models?') &&
+            !ledger(response.data)) diagnostics.add('usage', 'invalid');
         else if (response.data.unsaved === true) diagnostics.add('usage', 'unsaved');
       } else if (response.status === 0) diagnostics?.add(path === '/quota' ? 'quota' : 'usage', 'unavailable');
       return response;
@@ -392,6 +460,19 @@ export function usageReader(
   return {
     invalidate,
     async week() { return week((await snapshot('/week')).data); },
+    async chart() {
+      const response = await read('/week/chart');
+      return response.status === 404 ? week((await snapshot('/week')).data) : weekChart(response.data);
+    },
+    async dayVendor(date: unknown, vendor: unknown, hours: unknown) {
+      const query = reportQuery(date, vendor);
+      if (!query || (hours !== 6 && hours !== 24)) return null;
+      return vendorReport((await read(`/week/vendor?${query}&hours=${hours}`)).data, hours);
+    },
+    async dayModels(date: unknown, vendor: unknown) {
+      const query = reportQuery(date, vendor);
+      return query ? modelReport((await read(`/week/models?${query}`)).data) : null;
+    },
     async weeklyModelCache() { return weeklyModelCache((await snapshot('/week')).data); },
     async tools() { return toolReport((await read('/tools')).data); },
     async activity(reuse = false) {

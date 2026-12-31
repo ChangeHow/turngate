@@ -1676,7 +1676,8 @@ test('dist is a standalone executable extension with no runtime dependencies or 
     const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
     for (const field of ['scripts', 'dependencies', 'devDependencies']) assert.equal(manifest[field], undefined);
     assert.deepEqual((await readdir(dir)).sort(), [
-      'bridge.js', 'compat', 'compression.js', 'diagnostics-worker.js', 'diagnostics.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
+      'bridge.js', 'compat', 'compression.js', 'diagnostics-worker.js', 'diagnostics.js', 'gateway.js', 'model-label.js',
+      'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
       'page', 'turngate.svg', 'turngate-compress', 'THIRD_PARTY_NOTICES',
     ].sort());
     const { panel, providerLogos } = manifest.openchamber.contributes;

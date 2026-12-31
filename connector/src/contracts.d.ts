@@ -71,7 +71,19 @@ export interface Sample {
 export interface Week {
   days: { date: string; vendors: Partial<Record<Vendor, Sample>> }[] | null;
   unsaved: boolean;
+  separate?: boolean;
 }
+export interface VendorReport extends Sample {
+  medianQPM: number | null;
+  buckets: { start: string; end: string; metrics: (number | null)[] }[];
+  unsaved: boolean;
+}
+export interface ModelReport {
+  items: { id: string; name?: string; tokens: number; metrics: (number | null)[] }[];
+  unattributed: number | null;
+  unsaved: boolean;
+}
+export type DetailResult<T> = { report: T | null };
 export interface ToolDay {
   date: string;
   requests: number;
@@ -94,6 +106,8 @@ export interface Tools {
 export interface PageResponses {
   '/tools': Tools;
   '/week': Week;
+  '/week/vendor': DetailResult<VendorReport>;
+  '/week/models': DetailResult<ModelReport>;
   '/export': { file: string };
   '/status': ModelStatus;
   '/refresh': ModelStatus;

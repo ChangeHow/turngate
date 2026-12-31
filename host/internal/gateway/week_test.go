@@ -56,6 +56,64 @@ func TestFirstTextIgnoresNonTextDeltas(t *testing.T) {
 	}
 }
 
+func TestDayDetailsKeepMeasuredBucketsAndMissingTimingSeparate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	l, err := openLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yesterday := time.Now().AddDate(0, 0, -1)
+	day := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, yesterday.Location())
+	now := day.Add(14 * time.Hour)
+	key := usageKey{Vendor: "gpt", Provider: "openai-api", Model: "gpt-test", Tier: "standard"}
+	usage := counts{Calls: 1, Measured: 1, Input: 80, Cached: 20, Output: 40}
+	for i, minute := range []int{15, 15, 45} {
+		at := day.Add(13*time.Hour + time.Duration(minute)*time.Minute)
+		if i == 2 {
+			key.Tier = "fast"
+			if err := l.record(at, key, usage); err != "" {
+				t.Fatal(err)
+			}
+			continue
+		}
+		x := &transfer{firstText: time.Duration(200+200*i) * time.Millisecond}
+		x.start = at.Add(-time.Second - x.firstText)
+		if err := l.record(at, key, usage, x); err != "" {
+			t.Fatal(err)
+		}
+	}
+	l, err = openLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := l.dayReport(t.Context(), now, day, "gpt", 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := raw.(vendorDayReport)
+	if report.Tokens == nil || *report.Tokens != 360 || report.MedianQPM == nil || *report.MedianQPM != 1.5 || len(report.Buckets) != 24 {
+		t.Fatalf("day report: %+v", report)
+	}
+	for i, expected := range []float64{25, 40, 2, 300} {
+		measured := report.Buckets[21].Metrics[i]
+		if measured == nil || *measured != expected {
+			t.Fatalf("bucket metric %d: %v, want %v", i, measured, expected)
+		}
+	}
+	if report.Buckets[22].Metrics != (reportMetrics{}) || report.Buckets[23].Metrics[1] != nil ||
+		report.Buckets[23].Metrics[3] != nil {
+		t.Fatal("missing timing must not be filled with daily values")
+	}
+	raw, err = l.dayReport(t.Context(), now, day, "gpt", 6, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := raw.(map[string]any)["items"].([]modelDayRow)
+	if len(items) != 1 || items[0].Tokens != 360 || items[0].Metrics[3] == nil || *items[0].Metrics[3] != 300 {
+		t.Fatalf("per-model timing and base model attribution: %+v", items)
+	}
+}
+
 func TestWeeklyModelCacheCombinesTiersAndKeepsUnattributedInput(t *testing.T) {
 	at := time.Date(2026, 12, 30, 14, 0, 0, 0, time.Local)
 	day := at.Format(time.DateOnly)

@@ -169,7 +169,7 @@ type modelCacheDay struct {
 	UnattributedInput int64                       `json:"unattributedInputTokens"`
 }
 
-func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
+func (l *ledger) lockWeekly(ctx context.Context) bool {
 	// Wait for the matching intake without holding up usage receipts or the
 	// timing exporter. A newer receipt may arrive while we wait.
 	var ready <-chan struct{}
@@ -177,18 +177,24 @@ func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
 		if ready != nil {
 			select {
 			case <-ctx.Done():
-				return nil
+				return false
 			case <-ready:
 			}
 		}
 		l.timingMu.Lock()
 		l.Lock()
 		if ready == l.staged {
-			break
+			return true
 		}
 		ready = l.staged
 		l.Unlock()
 		l.timingMu.Unlock()
+	}
+}
+
+func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
+	if !l.lockWeekly(ctx) {
+		return nil
 	}
 	defer l.timingMu.Unlock()
 	defer l.Unlock()

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import type { PageRequest, ToolDay, Tools, Vendor, Week } from '../src/contracts.js';
 import { refreshGroup } from './refresh.js';
 import { localDate } from './summary.js';
+import { DailyDetails, Indicators } from './usage-detail.js';
 
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const names = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
@@ -44,53 +45,35 @@ function Bars({ dates, columns, selected, choose, focus = -1, unit = 'Token', co
   })}</div>;
 }
 
-function Trend({ values, selected }: { values: (number | null)[]; selected: number }) {
-  const valid = values.filter(v => v !== null);
-  if (!valid.length) return <small>暂无数据</small>;
-  const low = Math.min(...valid);
-  const range = Math.max(...valid) - low;
-  const y = (v: number) => range ? 34 - 28 * (v - low) / range : 20;
-  return <svg viewBox="0 0 140 40" aria-label="近七日趋势">{values.map((v, i) => {
-    if (v === null) return null;
-    const prev = values[i - 1], x = 4 + i * 22;
-    return <g key={i}>
-      {prev != null && <line x1={x - 22} y1={y(prev)} x2={x} y2={y(v)} stroke="currentColor" strokeWidth="1.8"/>}
-      <circle cx={x} cy={y(v)} r={i === selected ? 3 : 1.4} fill="currentColor"/>
-    </g>;
-  })}</svg>;
-}
-
-function Report({ days, unsaved }: Week) {
+function Report({ data: { days, unsaved, separate }, request, active, revision }: {
+  data: Week; request: PageRequest; active: boolean; revision: number;
+}) {
   const [date, select] = useState('');
   const [vendor, change] = useState<Vendor>('gpt');
+  const [hours, setHours] = useState<6 | 24>(6);
   if (!days) return null;
   const vendors = (Object.keys(names) as Vendor[]).filter(v => days.some(d => d.vendors[v]));
-  const current = vendors.includes(vendor) ? vendor : vendors[0];
-  if (!current) return <p>近七天暂无调用记录</p>;
   const index = days.some(d => d.date === date) ? days.findIndex(d => d.date === date) : 6;
+  const day = days[index]!;
+  const available = vendors.filter(v => (day.vendors[v]?.tokens ?? 0) > 0);
+  const current = available.includes(vendor) ? vendor : available[0];
   return <>
     {unsaved && <small>统计尚未写入磁盘</small>}
     <Bars dates={days.map(d => d.date)} columns={days.map(d => vendors.map(v => d.vendors[v]?.tokens ?? null))}
       colors={vendors.map(v => vendorColors[v])} selected={index} choose={i => select(days[i]!.date)}/>
-    <div className="tabs vendors" role="tablist" aria-label="厂商">{vendors.map(v => {
-      const value = days[index]!.vendors[v]?.tokens;
-      return <button key={v} role="tab" aria-selected={current === v} onClick={() => change(v)}
-        style={current === v ? { boxShadow: `inset 0 -2px ${vendorColors[v]}` } : undefined}>
-        <i style={{ background: vendorColors[v] }}/>{names[v]} {value == null ? '—' : compact.format(value)}
-      </button>;
-    })}</div>
-    <div className="bento" role="tabpanel" aria-label={`${names[current]} ${days[index]!.date}`}>
-      {metrics.map((name, k) => {
-        const values = days.map(d => d.vendors[current]?.metrics[k] ?? null);
-        const v = values[index];
-        return <article className="quota" key={name}>
-          <small>{name}</small>
-          <div className="windows"><div className="value">{v == null ? '—' : +v.toFixed(1)}
-            {v != null && <small>{['%', ' tok/s', '', ' ms'][k]}</small>}</div></div>
-          <div style={{ color: vendorColors[current] }}><Trend values={values} selected={index}/></div>
-        </article>;
-      })}
-    </div>
+    {current ? <>
+      <div className="tabs vendors" role="tablist" aria-label="厂商">{available.map(v =>
+        <button key={v} role="tab" aria-selected={current === v} onClick={() => change(v)}
+          style={current === v ? { boxShadow: `inset 0 -2px ${vendorColors[v]}` } : undefined}>
+          <i style={{ background: vendorColors[v] }}/>{names[v]}
+        </button>)}</div>
+      <div role="tabpanel" aria-label={`${names[current]} ${day.date}`}>
+        {separate ? <DailyDetails key={`${day.date}/${current}`} request={request} date={day.date} vendor={current}
+          color={vendorColors[current]} active={active} revision={revision} hours={hours} setHours={setHours}/> :
+          <><Indicators summary={day.vendors[current] ?? null} median={null}/>
+            <small>当前 Host 不提供分时趋势和模型明细。</small></>}
+      </div>
+    </> : <p role="status">当日暂无已计量用量</p>}
   </>;
 }
 
@@ -173,22 +156,34 @@ export function reports(request: PageRequest) {
     const root = createRoot(document.getElementById(id)!);
     let saved: Week | Tools | undefined;
     let time = '';
-    function render(failed: boolean) {
+    let active = false;
+    let revision = 0;
+    let failed = false;
+    function render() {
       root.render(<>
         {failed && <div className="notice" role="status"><small>{saved ? `暂未更新 · 数据截至 ${time}` : '数据暂不可用'}</small>
           <button className="bulk-action" onClick={() => group.refresh()}>重试</button></div>}
-        {saved ? 'days' in saved ? <Report {...saved}/> :
+        {saved ? 'days' in saved ? <Report data={saved} request={request} active={active} revision={revision}/> :
           <ToolActivity days={saved.tools!} unsaved={saved.unsaved}/> : !failed && <Loading week={id === 'week'}/>}
       </>);
     }
     const group = refreshGroup([], 30000, async () => {
-      if (!saved) render(false);
+      if (!saved) render();
       const result = await request(`/${id}` as const).catch(() => null);
-      if (!result || ('days' in result ? !result.days : !result.tools)) return render(true);
+      revision++;
+      failed = !result || ('days' in result ? !result.days : !result.tools);
+      if (failed || !result) return render();
       saved = result;
       time = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-      render(false);
+      render();
     }, true);
-    return group;
+    if (id !== 'week') return group;
+    return Object.assign((visible: boolean) => {
+      if (active !== visible) {
+        active = visible;
+        if (saved) render();
+      }
+      group(visible);
+    }, { refresh: group.refresh });
   });
 }

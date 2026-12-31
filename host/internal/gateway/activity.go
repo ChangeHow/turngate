@@ -140,7 +140,7 @@ func openActivity(dir string, write bool) (*sql.DB, error) {
 		return nil, errors.New("unsupported activity version")
 	}
 	if write {
-		if _, err := db.Exec(categorySchema); err != nil {
+		if _, err := db.Exec(categorySchema + reportTimingSchema); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -292,7 +292,15 @@ func (batch activityBatch) commit(ctx context.Context, db *sql.DB, sequence int6
 					micros=micros+excluded.micros`, k.Day, k.Vendor, ms, t.samples, t.tokens, t.micros); err != nil {
 					return err
 				}
+				if _, err := tx.Exec(`INSERT INTO report_timing VALUES (?,?,?,?,?,?,?,?)
+					ON CONFLICT DO UPDATE SET samples=samples+excluded.samples,tokens=tokens+excluded.tokens,
+					micros=micros+excluded.micros`, k.Day, k.Vendor, k.Model, k.Minute/900*900, ms, t.samples, t.tokens, t.micros); err != nil {
+					return err
+				}
 			}
+		}
+		if _, err := tx.Exec("DELETE FROM report_timing WHERE day<?", time.Now().AddDate(0, 0, -7).Format(time.DateOnly)); err != nil {
+			return err
 		}
 		_, err := tx.Exec("UPDATE progress SET usage=? WHERE state=1", sequence)
 		return err

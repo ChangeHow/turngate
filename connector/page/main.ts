@@ -4,6 +4,7 @@ import { setupSummary, setTheme } from './summary.js';
 import { reports } from './reports.js';
 import { prependBrand } from './brand.js';
 import { modelFolds } from './model-folds.js';
+import { modelLabel } from '../src/model-label.js';
 import type { DisplayModel, PagePath, PageResponses, UnknownObject, Vendor } from '../src/contracts.js';
 
 declare const __ICONS__: Record<'ChevronDown' | 'Download' | 'Eye' | 'EyeOff' | 'Pencil' | 'RefreshCw', string>;
@@ -128,12 +129,12 @@ function groups(models: DisplayModel[]) {
   return sections;
 }
 
-function row({ id, name, limit, hidden, alias, context }: DisplayModel) {
+function row(model: DisplayModel) {
+  const { id, name, limit, hidden, alias, context } = model;
   const item = node('div', null, 'item');
   const line = node('div', null, 'line');
   const tools = node('div', null, 'tools');
-  const label = node('span', alias || name || id, hidden ? 'label dim' : 'label');
-  label.title = label.textContent === id ? id : `${label.textContent}\n${id}`;
+  const label = node('span', modelLabel(id, model), hidden ? 'label dim' : 'label');
   const actions = node('div', null, 'row-actions');
   actions.setAttribute('role', 'group');
   actions.setAttribute('aria-label', `${label.textContent} 操作`);
@@ -148,7 +149,7 @@ function row({ id, name, limit, hidden, alias, context }: DisplayModel) {
       const field = editor.querySelector<HTMLInputElement>('[name=context]')!;
       const title = editor.querySelector<HTMLInputElement>('[name=alias]')!;
       Object.assign(field, { min: limit.output, max: limit.context, placeholder: limit.context, value: context ?? '' });
-      Object.assign(title, { placeholder: name || id, value: alias || '' });
+      Object.assign(title, { placeholder: modelLabel(id, { name }), value: alias || '' });
       editor.querySelector('button')!.onclick = () => update('/edit', { id, name: '', context: null });
       const apply = () => {
         if (field.reportValidity()) update('/edit', { id, name: title.value, context: field.value ? field.valueAsNumber : null });

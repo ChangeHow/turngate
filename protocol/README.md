@@ -46,8 +46,13 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | `GET /v1/quota` | 按厂商分别返回 `status`（`ok`、`unavailable`、`unsupported`）和可选 `windows`。每项含 `name`、可选 `usedPercent` 和 `resetAt`（Unix 毫秒），或用 `name` 和十进制字符串 `balance` 表示货币余额 |
 | `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内。可选响应头 `Turngate-Usage-Delta: today` 表示支持 `GET /v1/usage/today`，只返回当天的完整分组，跨日重新读取全量。 |
 | `GET /v1/week`、`GET /v1/week/today` | 同一账本的最近七个本地自然日或仅今天，按日期和厂商返回上述字段及 `QPM`（完成分钟的调用峰值）、`TTFT`（成功流从 Host 接收到首段非空正文的毫秒中位数）、`TPS`（已计量成功流输出 Token 合计除以首段正文至完成的总秒数）。缺少指标返回 `null`，没有调用的日期为空对象。跨日重新获取七天。 |
+| `GET /v1/week/chart` | 七个 Host 自然日的绘图摘要。`{today, days, unsaved}` 保持账本日期形状；`days[日期][厂商]` 的值仅为已计量 Token，未计量为 `null`，没有调用的日期为空对象。 |
+| `GET /v1/week/vendor?date=YYYY-MM-DD&vendor=gpt&hours=6` | 所选日期及厂商的 `{tokens, metrics, medianQPM, buckets, unsaved}`。`metrics` 顺序为缓存命中率（百分数）、TPS、QPM 峰值、TTFT 中位数（毫秒）。QPM 中位数只统计有调用的分钟。`hours` 可为 `6`（默认）或 `24`；今天截至最近完成的 15 分钟边界，历史日期截至次日零点。`buckets` 按时间递增，每项为 `{start, end, metrics}`，边界是带 Host 偏移的 RFC 3339 时间，缺失值为 `null`。跨日窗口可含前一天。 |
+| `GET /v1/week/models?date=YYYY-MM-DD&vendor=gpt` | 所选日期及厂商的 `{items, unattributed, unsaved}`。每项 `{id, tokens, metrics}` 为有已计量用量的基础模型，各速度档位合并。`metrics` 顺序同厂商接口，模型的 QPM 槽为 `null`；`unattributed` 为未归到模型的已计量 Token，没有记录时为 `null`。显示名称由客户端目录解析。 |
 
 七日及当天响应可带顶层 `modelCache: true`。支持时厂商行可带 `modelCache: {models, unattributedInputTokens}`；`models[模型 ID]` 含 `inputTokens`、`cachedTokens`，按基础模型合计各速度档位。`models: null` 表示没有可归到模型的记录；厂商行缺少 `modelCache` 表示明细不可用。`unattributedInputTokens` 保留旧账本中未能归到模型的输入量。客户端用缓存读取 Token 除以输入 Token，零输入不计算命中率。旧客户端可忽略这些字段。
+
+新的七日明细只接受最近七个 Host 自然日和已知厂商，参数无效返回 `400`，读失败返回 `503`。旧 Host 的 `/v1/week/chart` 返回 `404` 时，可回退 `/v1/week` 展示旧版日汇总。分时及按模型的 TPS、TTFT 仅依据有细分采样的记录；升级前只有日汇总的历史不会补算，缺少采样的指标为 `null`。厂商和模型明细独立读取，旧版 `/v1/week` 供已有客户端和 Agent 工具继续使用。
 
 ### 账本读取
 

@@ -25,10 +25,10 @@ Connector `0.2.7` 支持手机端 Side Panel 和 Pages。手机上可从会话�
 
 `0.2.9` 修复了 OpenCode 重载插件时中断在途请求的问题。首次从旧版升级前，请等正在生成的回复结束。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.18` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.19` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.18
+https://github.com/ChangeHow/turngate.git#v0.2.19
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：

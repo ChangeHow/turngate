@@ -34,6 +34,8 @@ run from the repository root. For cross-component work, read each affected guide
   devices receive gateway keys. Keep vendor credentials on Host.
 - Preserve native protocols, stream promptly and propagate cancellation.
   Never replay a model POST or share compression state across requests.
+- Use the model's display name for every user-facing model label. Never fall
+  back to the model ID when the display name is missing.
 - Persist only aggregates for telemetry. Never log or store prompts, outputs,
   tool arguments, attachments, request headers, secrets or raw upstream errors
   in diagnostics or statistics.

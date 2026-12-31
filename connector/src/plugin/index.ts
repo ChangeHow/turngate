@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { listen } from '../bridge.js';
 import { Diagnostics } from '../diagnostics.js';
+import { modelLabel } from '../model-label.js';
 import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
 import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
@@ -318,7 +319,16 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
           if (cached) return { connected, warning, models: rows, retrying: true };
         }
         if (path === '/activity') return { ...await usage.activity(body?.reuse === true), scope };
-        if (path === '/week') return { ...await usage.week(), scope };
+        if (path === '/week') return { ...await usage.chart(), scope };
+        if (path === '/week/vendor') return { report: await usage.dayVendor(body?.date, body?.vendor, body?.hours), scope };
+        if (path === '/week/models') {
+          const report = await usage.dayModels(body?.date, body?.vendor);
+          if (report) {
+            const catalog = new Map(rows.filter(row => row.vendor === body?.vendor).map(row => [row.id, row]));
+            for (const item of report.items) item.name = modelLabel(item.id, catalog.get(item.id));
+          }
+          return { report, scope };
+        }
         if (path === '/tools') return { ...await usage.tools(), scope };
         if (path === '/quotas') {
           const { quotas, ageMs } = await usage.quotas(body?.reuse === true);
