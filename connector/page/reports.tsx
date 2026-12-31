@@ -5,11 +5,24 @@ import { refreshGroup } from './refresh.js';
 
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const names = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
-const palette = ['var(--oc-primary)', 'var(--oc-info, #2c6ebd)', 'var(--oc-success, #517734)', 'var(--oc-muted)'];
-const color = (i: number) => palette[i] ?? `hsl(${i * 137.5 % 360} 48% 53%)`;
+// The SDK sets color-scheme on the document when the host switches themes.
+const vendorColors = {
+  gpt: 'light-dark(#05a27c, #008768)',
+  glm: 'light-dark(#896efa, #7559df)',
+  deepseek: 'light-dark(#e96c18, #ca560a)',
+};
+const palette = [
+  ...Object.values(vendorColors),
+  'light-dark(#159ad5, #007fb7)', 'light-dark(#e85090, #c63c75)',
+  'light-dark(#8b980a, #798507)', 'light-dark(#b95dd4, #a34bbd)',
+  'light-dark(#c68219, #ae7119)', 'light-dark(#7289ae, #5a749a)',
+  'light-dark(#f15352, #cd3e40)',
+];
+const color = (i: number) => palette[i] ?? `hsl(${i * 137.5 % 360} 60% var(--chart-lightness))`;
 const sum = (a: number[]) => a.reduce((n, v) => n + v, 0);
 
-function Bars({ dates, columns, selected, choose, focus = -1, unit = 'Token' }: {
+function Bars({ dates, columns, selected, choose, focus = -1, unit = 'Token', colors }: {
+  colors?: string[];
   dates: string[]; columns: (number | null)[][]; selected?: number; choose?: (i: number) => void; focus?: number; unit?: string;
 }) {
   const totals = columns.map(column => sum(column.map(v => v ?? 0)));
@@ -20,7 +33,7 @@ function Bars({ dates, columns, selected, choose, focus = -1, unit = 'Token' }: 
     const content = <>
       {choose && <small>{total}</small>}
       <span className="plot">{column.map((value, j) => <span key={j} style={{
-        height: `${100 * (value ?? 0) / max}%`, background: color(j), opacity: focus < 0 || focus === j ? 1 : .18,
+        height: `${100 * (value ?? 0) / max}%`, background: colors?.[j] ?? color(j), opacity: focus < 0 || focus === j ? 1 : .18,
       }}/>)}</span>
       <small>{i === 6 ? '今天' : date.slice(-2)}</small>
     </>;
@@ -56,11 +69,12 @@ function Report({ days, unsaved }: Week) {
   return <>
     {unsaved && <small>统计尚未写入磁盘</small>}
     <Bars dates={days.map(d => d.date)} columns={days.map(d => vendors.map(v => d.vendors[v]?.tokens ?? null))}
-      selected={index} choose={i => select(days[i]!.date)}/>
-    <div className="tabs vendors" role="tablist" aria-label="厂商">{vendors.map((v, i) => {
+      colors={vendors.map(v => vendorColors[v])} selected={index} choose={i => select(days[i]!.date)}/>
+    <div className="tabs vendors" role="tablist" aria-label="厂商">{vendors.map(v => {
       const value = days[index]!.vendors[v]?.tokens;
-      return <button key={v} role="tab" aria-selected={current === v} onClick={() => change(v)}>
-        <i style={{ background: color(i) }}/>{names[v]} {value == null ? '—' : compact.format(value)}
+      return <button key={v} role="tab" aria-selected={current === v} onClick={() => change(v)}
+        style={current === v ? { boxShadow: `inset 0 -2px ${vendorColors[v]}` } : undefined}>
+        <i style={{ background: vendorColors[v] }}/>{names[v]} {value == null ? '—' : compact.format(value)}
       </button>;
     })}</div>
     <div className="bento" role="tabpanel" aria-label={`${names[current]} ${days[index]!.date}`}>
@@ -71,7 +85,7 @@ function Report({ days, unsaved }: Week) {
           <small>{name}</small>
           <div className="windows"><div className="value">{v == null ? '—' : +v.toFixed(1)}
             {v != null && <small>{['%', ' tok/s', '', ' ms'][k]}</small>}</div></div>
-          <div style={{ color: color(vendors.indexOf(current)) }}><Trend values={values} selected={index}/></div>
+          <div style={{ color: vendorColors[current] }}><Trend values={values} selected={index}/></div>
         </article>;
       })}
     </div>
