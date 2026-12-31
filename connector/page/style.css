@@ -181,6 +181,10 @@ footer { margin-top: 12px; font-size: 13px }
 .trend-gap { fill: var(--oc-muted); opacity: .14 }
 .trend-axis { margin-top: 4px }
 .trend-gap-key { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--oc-muted); opacity: .45 }
+.trend-empty {
+  position: absolute; inset: 0; display: grid; place-content: center; text-align: center;
+  padding: 0 8px; color: var(--oc-muted); pointer-events: none;
+}
 .trend-tooltip {
   position: absolute; top: 1px; transform: translateX(-50%); pointer-events: none;
   display: grid; justify-items: start; padding: 4px 8px; white-space: nowrap;

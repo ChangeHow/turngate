@@ -222,6 +222,11 @@ export function toolReport(data?: UnknownObject): Tools {
           sum(skills) > (calls.skill ?? 0)) return missing;
       result.skills = skills;
     }
+    if (row.skillNamesRecorded !== undefined) {
+      const recorded = row.skillNamesRecorded;
+      if (!count(recorded) || recorded < sum(result.skills ?? {}) || recorded > (calls.skill ?? 0)) return missing;
+      result.skillNamesRecorded = recorded;
+    }
     tools.push(result);
   }
   return { tools, unsaved: data.unsaved };

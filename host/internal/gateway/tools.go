@@ -16,8 +16,9 @@ type toolParser interface {
 }
 
 const (
-	maxToolItems = 128
-	maxNameBytes = 64
+	maxToolItems   = 128
+	maxNameBytes   = 64
+	maxSkillLabels = 512
 )
 
 type toolResult struct {
@@ -257,6 +258,7 @@ func (t *chatTools) aggregate() toolResult {
 type responseCall struct {
 	name          string
 	label         string
+	skill         skillArgs
 	done, invalid bool
 }
 
@@ -271,6 +273,10 @@ func (t *responsesTools) item(index int, item toolItem, done bool) {
 		t.track(index, item.Name, done && (item.Status == "" || item.Status == "completed"))
 		if item.Type == "function_call" && len(item.Arguments) > 0 {
 			t.identify(index, item.Arguments)
+		}
+		if call := t.callsByIndex[index]; call.done && call.skill != "" {
+			call.skill = ""
+			t.callsByIndex[index] = call
 		}
 	case "message", "reasoning", "compaction":
 	default:
@@ -316,11 +322,25 @@ func (t *responsesTools) observe(e *responseFrame, event string) {
 	switch event {
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
 		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
-		// Keep only the slot. A later completed item may resolve it.
 		t.seen = true
 		index := toolIndex(e.OutputIndex, -1)
 		t.track(index, "", false)
-		if event == "response.function_call_arguments.done" {
+		switch event {
+		case "response.function_call_arguments.delta":
+			call := t.callsByIndex[index]
+			if !isSkill(call.name) || call.done || call.invalid || call.label != "" {
+				return
+			}
+			if len(e.Delta) > 1024 {
+				call.skill = "!"
+			} else {
+				call.skill.append(argumentFragment(e.Delta))
+			}
+			if label := call.skill.label(); label != "" {
+				call.label, call.skill = label, ""
+			}
+			t.callsByIndex[index] = call
+		case "response.function_call_arguments.done":
 			t.identify(index, e.Arguments)
 		}
 	case "response.output_item.added", "response.output_item.done":

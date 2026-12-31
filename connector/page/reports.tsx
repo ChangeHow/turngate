@@ -84,8 +84,14 @@ function Distribution({ days, selected, choose, skills = false }: {
   const daily = days.map(d => {
     if (!skills) return new Map(Object.entries(d.calls));
     const counts = new Map(Object.entries(d.skills ?? {}));
-    const unknown = (d.calls.skill ?? 0) - sum([...counts.values()]);
-    if (unknown) counts.set('未分类', unknown);
+    const resolved = sum([...counts.values()]);
+    const total = d.calls.skill ?? 0;
+    if (d.skillNamesRecorded === undefined) {
+      if (total > resolved) counts.set('名称不可用', total - resolved);
+    } else {
+      if (d.skillNamesRecorded > resolved) counts.set('待恢复名称', d.skillNamesRecorded - resolved);
+      if (total > d.skillNamesRecorded) counts.set('未采集名称', total - d.skillNamesRecorded);
+    }
     return counts;
   });
   // Keep stack order and colors stable while the selected day's ranking changes.
@@ -106,7 +112,7 @@ function Distribution({ days, selected, choose, skills = false }: {
   const focused = ranking.find(r => r.name === focus)?.i ?? -1;
   return <section aria-label={title}>
     <div className="line"><h2>{title} {available ? `${total.toLocaleString()} 次` : '—'}</h2>
-      <small>{!skills && '全部设备 · '}{selected < 0 ? '近 7 天' : days[selected]!.date}</small></div>
+      <small>全部设备 · {selected < 0 ? '近 7 天' : days[selected]!.date}</small></div>
     <Bars dates={days.map(d => d.date)} columns={days.map((d, i) => !d.complete ? [null] :
       rows.length ? rows.map(r => r.values[i]!) : [0])} unit={`次${title}`} selected={selected} choose={choose} focus={focused}/>
     <div className={skills ? 'skill-list' : 'legend'}>

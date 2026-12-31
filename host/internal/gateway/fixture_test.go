@@ -428,9 +428,15 @@ func TestFixtureHost(t *testing.T) {
 		if bytes.Contains(head, []byte(`"_fixture":"skill"`)) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			if r.URL.Path == "/backend-api/codex/responses" {
-				io.WriteString(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"skill","arguments":"{\"id\":\"fixture-demo\"}"}}
+				io.WriteString(w, `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"skill"}}
 
-data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"skill","arguments":"{\"id\":\"fixture-demo\"}"}],"usage":{"input_tokens":5,"output_tokens":3}}}
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"id\":\"fixture-"}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"demo\"}"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"skill"}}
+
+data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"skill"}],"usage":{"input_tokens":5,"output_tokens":3}}}
 
 `)
 			} else {

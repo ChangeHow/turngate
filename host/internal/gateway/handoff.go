@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -31,6 +33,9 @@ type handoff struct {
 	Catalog *modelList
 	Next    time.Time
 	Quota   *codexSnapshot
+	// Resolved identifiers are exchanged only over the private worker socket.
+	// Do not include tool arguments, per-call state, or raw labels on disk.
+	SkillLabels []string `json:",omitempty"`
 }
 
 func digest(v any) [32]byte {
@@ -56,7 +61,10 @@ func (g *gateway) Checkpoint() (json.RawMessage, error) {
 		return nil, errors.New("usage not saved")
 	}
 	r := g.active.Load()
-	h := handoff{Config: r.configDigest(), Totals: digest(g.stats.days), Reloads: g.reloads.Load(), Quota: r.quota.Load()}
+	g.stats.Lock()
+	h := handoff{Config: r.configDigest(), Totals: digest(g.stats.days), Reloads: g.reloads.Load(),
+		Quota: r.quota.Load(), SkillLabels: slices.Sorted(maps.Values(g.stats.skillLabels))}
+	g.stats.Unlock()
 	if d := r.discovery; d != nil && d.latest.Load() != nil {
 		h.Catalog, h.Next = &d.latest.Load().list, d.next
 	}
@@ -69,6 +77,14 @@ func (g *gateway) Adopt(data json.RawMessage) error {
 	var h handoff
 	if json.Unmarshal(data, &h) != nil {
 		return errors.New("invalid handoff")
+	}
+	if len(h.SkillLabels) > maxSkillLabels {
+		return errors.New("invalid skill labels")
+	}
+	for _, label := range h.SkillLabels {
+		if !skillID.MatchString(label) {
+			return errors.New("invalid skill label")
+		}
 	}
 	fresh, err := New(g.env)
 	if err != nil || digest(fresh.stats.days) != h.Totals {
@@ -98,6 +114,12 @@ func (g *gateway) Adopt(data json.RawMessage) error {
 		r.discovery.next = h.Next
 	}
 	r.quota.Store(h.Quota)
+	if len(h.SkillLabels) > 0 {
+		fresh.stats.skillLabels = make(map[[32]byte]string, len(h.SkillLabels))
+		for _, label := range h.SkillLabels {
+			fresh.stats.skillLabels[sha256.Sum256([]byte(label))] = label
+		}
+	}
 	g.active.Store(r)
 	g.pid, g.stats = os.Getppid(), fresh.stats
 	g.stats.writer.events = &g.events

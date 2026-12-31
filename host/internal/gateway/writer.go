@@ -260,7 +260,7 @@ func (l *ledger) accept(batch analysisBatch) {
 				l.skillLabels = make(map[[32]byte]string)
 			}
 			for label := range labels {
-				if len(l.skillLabels) < 512 {
+				if len(l.skillLabels) < maxSkillLabels {
 					l.skillLabels[sha256.Sum256([]byte(label))] = label
 				}
 			}

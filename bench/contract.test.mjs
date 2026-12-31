@@ -684,8 +684,8 @@ test('zstd negotiation reaches Host over the Relay and invalid frames never reac
   });
 });
 
-test('Host groups skill calls across native protocols without storing argument text', async t => {
-  const c = await cluster();
+test('Host keeps Skill names across worker upgrades without storing argument text', async t => {
+  const c = await cluster({ upgrade: true });
   t.after(c.close);
   const submit = async gpt => {
     const res = await post(c, JSON.stringify({ _fixture: 'skill', stream: true,
@@ -697,10 +697,15 @@ test('Host groups skill calls across native protocols without storing argument t
   const today = async () => toolReport(await json(c.baseURL, '/tools', c.key)).tools.at(-1);
   await submit(true);
   await submit(false);
-  await eventually(async () => (await today()).skills?.['fixture-demo'] === 2, 'both protocols counted once');
+  await eventually(async () => (await today()).calls.skill === 2, 'both protocols counted once');
+  assert.deepEqual((await today()).skills, { 'fixture-demo': 2 });
+  await (await c.upgrade())('applied');
+  assert.deepEqual((await today()).skills, { 'fixture-demo': 2 });
   await c.restartHost();
   assert.deepEqual((await today()).calls, { skill: 2 });
-  assert.equal((await today()).skills, undefined);
+  const restarted = await today();
+  assert.equal(restarted.skills, undefined);
+  assert.equal(restarted.skillNamesRecorded, 2);
   const dir = `${c.ledger}.d`;
   for (const name of await readdir(dir)) assert.ok(!(await readFile(`${dir}/${name}`)).includes('fixture-demo'));
   await submit(false);

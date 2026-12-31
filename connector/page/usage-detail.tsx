@@ -57,8 +57,8 @@ export function Indicators({ summary, median, loading = false }: {
   </div>;
 }
 
-function TimeSeries({ buckets, metric, date, color }: {
-  buckets: VendorReport['buckets']; metric: number; date: string; color: string;
+function TimeSeries({ buckets, metric, date, color, hasDaily }: {
+  buckets: VendorReport['buckets']; metric: number; date: string; color: string; hasDaily: boolean;
 }) {
   const [active, setActive] = useState<number>();
   const { label, unit } = metrics[metric]!;
@@ -118,6 +118,9 @@ function TimeSeries({ buckets, metric, date, color }: {
             strokeWidth="5" strokeLinecap="round" vectorEffect="non-scaling-stroke"/>
         </>}
       </svg>
+      {!measured.length && active === undefined && <small className="trend-empty">
+        {hasDaily ? '所选时段没有分时样本，可查看上方日汇总。' : '所选时段没有分时样本。'}
+      </small>}
       {active !== undefined && <output className="trend-tooltip"
         style={{ left: `${Math.max(25, Math.min(75, x(active)))}%` }}>
         <small>{clock(buckets[gap?.first ?? active]!.start)}–{clock(buckets[(gap?.end ?? active + 1) - 1]!.end)}</small>
@@ -189,7 +192,8 @@ export function DailyDetails({ request, date, vendor, color, active, revision, h
         </div>
       </div>
       {loading ? <div className="placeholder skeleton-plot" aria-hidden="true"/> :
-        vendorReport && <TimeSeries key={`${metric}/${hours}`} buckets={vendorReport.buckets} metric={metric} date={date} color={color}/>}
+        vendorReport && <TimeSeries key={`${metric}/${hours}`} buckets={vendorReport.buckets}
+          metric={metric} date={date} color={color} hasDaily={vendorReport.metrics[metric] != null}/>}
     </section>
     {models.failed && <DetailNotice hasData={!!modelReport} retry={models.retry}/>}
     {(modelReport || !models.failed) && <Models report={modelReport} loading={!modelReport && !models.failed}/>}

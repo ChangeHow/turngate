@@ -9,19 +9,20 @@ import (
 )
 
 type toolDay struct {
-	Date        string           `json:"date"`
-	Requests    int64            `json:"requests"`
-	Complete    int64            `json:"complete"`
-	Partial     int64            `json:"partial"`
-	Unavailable int64            `json:"unavailable"`
-	Unsupported int64            `json:"unsupported"`
-	Pending     int64            `json:"pending"`
-	Untracked   int64            `json:"untracked"`
-	WithTools   int64            `json:"withTools"`
-	Multiple    int64            `json:"multiple"`
-	Calls       map[string]int64 `json:"calls"`
-	Models      map[string]int64 `json:"models"`
-	Skills      map[string]int64 `json:"skills,omitempty"`
+	Date               string           `json:"date"`
+	Requests           int64            `json:"requests"`
+	Complete           int64            `json:"complete"`
+	Partial            int64            `json:"partial"`
+	Unavailable        int64            `json:"unavailable"`
+	Unsupported        int64            `json:"unsupported"`
+	Pending            int64            `json:"pending"`
+	Untracked          int64            `json:"untracked"`
+	WithTools          int64            `json:"withTools"`
+	Multiple           int64            `json:"multiple"`
+	Calls              map[string]int64 `json:"calls"`
+	Models             map[string]int64 `json:"models"`
+	Skills             map[string]int64 `json:"skills,omitempty"`
+	SkillNamesRecorded *int64           `json:"skillNamesRecorded,omitempty"`
 }
 
 type toolWeek struct {
@@ -93,7 +94,13 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay, labels map[[3
 	GROUP BY day,model,coverage,metric,tool
 	UNION ALL SELECT day,'','pending','requests',0,sum(n)
 	FROM selected JOIN pending_tools ON bucket=id WHERE metric='requests' GROUP BY day`
-	if len(labels) > 0 {
+	// An older activity store may not have category counters until its first
+	// successful write. Keep that unknown separate from a recorded zero.
+	var categories bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='categories')").Scan(&categories); err != nil {
+		return err
+	}
+	if categories {
 		query += ` UNION ALL SELECT day,digest,'complete','category',0,n FROM categories
 			WHERE day BETWEEN ?1 AND ?2 AND n>0`
 	}
@@ -104,6 +111,9 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay, labels map[[3
 	defer rows.Close()
 	byDate := make(map[string]*toolDay)
 	for i := range days {
+		if categories {
+			days[i].SkillNamesRecorded = new(int64)
+		}
 		byDate[days[i].Date] = &days[i]
 	}
 	for rows.Next() {
@@ -122,6 +132,7 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay, labels map[[3
 			if len(model) != 32 {
 				return errors.New("invalid category digest")
 			}
+			*d.SkillNamesRecorded += n
 			if name := labels[[32]byte([]byte(model))]; name != "" {
 				if d.Skills == nil {
 					d.Skills = make(map[string]int64)
@@ -155,6 +166,16 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay, labels map[[3
 			d.Models[model] += n
 		default:
 			return errors.New("invalid tool metric")
+		}
+	}
+	for i := range days {
+		day := &days[i]
+		total := day.Calls["skill"]
+		if day.SkillNamesRecorded != nil && *day.SkillNamesRecorded > total {
+			return errors.New("inconsistent skill totals")
+		}
+		if total == 0 {
+			day.SkillNamesRecorded = nil
 		}
 	}
 	return rows.Err()

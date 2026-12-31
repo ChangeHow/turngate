@@ -97,6 +97,7 @@ export interface ToolDay {
   multiple: number;
   calls: Record<string, number>;
   skills?: Record<string, number>;
+  skillNamesRecorded?: number;
   models: Record<string, number>;
 }
 export interface Tools {
