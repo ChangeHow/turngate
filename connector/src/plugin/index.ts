@@ -8,7 +8,7 @@ import { Diagnostics } from '../diagnostics.js';
 import { baseURL, gatewayKey, getJSON, object, quotaProvider, vendors } from '../gateway.js';
 import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
-import { usageReader } from '../usage.js';
+import { toolReport, usageReader } from '../usage.js';
 import { delegation } from './delegation.js';
 import { openChamberStateFor } from './skills.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
@@ -270,6 +270,10 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         }
         if (path === '/activity') return { ...await usage.activity(body?.reuse === true), scope };
         if (path === '/week') return { ...await usage.week(), scope };
+        if (path === '/tools') {
+          const data = key ? (await getJSON('/tools', key, signal, fetch, targetURL)).data : undefined;
+          return { ...toolReport(data), scope };
+        }
         if (path === '/skills') return ctx.tool.hook ? instance.activity.report() : { skills: null, sessions: 0, dates: [] };
         if (path === '/quotas') return { ...await usage.quotas(body?.reuse === true), scope };
         if (path === '/today') return usage.today();

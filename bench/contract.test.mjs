@@ -10,7 +10,7 @@ import { getJSON } from '../connector/dist/gateway.js';
 import { catalog } from '../connector/dist/compat/catalog.js';
 import { openCode } from '../connector/dist/compat/opencode.js';
 import { openTransport } from '../connector/dist/transport.js';
-import { readUsage, usageReader } from '../connector/dist/usage.js';
+import { readUsage, toolReport, usageReader } from '../connector/dist/usage.js';
 import { cluster, eventually, get, json, total } from './cluster.mjs';
 
 const chat = '/chat/completions';
@@ -42,6 +42,8 @@ test('production Host and Relay serve the compiled connector over verified end-t
   assert.deepEqual(list.data, [{ id: 'smoke', path: chat, vendor: 'deepseek' }]);
   assert.deepEqual(await json(c.local, '/health', c.key), { ok: true });
   assert.equal((await get(c.local, '/health', 'invalid')).status, 401);
+  assert.equal((await get(c.local, '/v1/tools', 'invalid')).status, 401);
+  assert.deepEqual(await json(c.local, '/v1/tools', c.key), await json(c.baseURL, '/tools', c.key));
   for (const override of [{ gatewayServerName: 'other.test' }, { gatewayCA: c.relayCA }]) {
     const invalid = await openTransport({ ...c.options, ...override }, c.key);
     try {
@@ -699,6 +701,14 @@ test('native tool arguments arrive before completion, in order, and only usage r
   }
   assert.equal((await stats(c)).requests, 3);
   const { firstHTTP, measuredFallback } = await c.restartHost();
+  const report = toolReport(await json(c.baseURL, '/tools', c.key));
+  assert.equal(report.unsaved, false);
+  assert.equal(report.tools?.length, 7);
+  assert.deepEqual(report.tools.at(-1), {
+    date: (await usage(c)).today, requests: 3, complete: 3, partial: 0, unavailable: 0,
+    unsupported: 0, pending: 0, untracked: 0, withTools: 3, multiple: 0,
+    calls: { read: 3 }, models: { 'fixture-gpt': 1, 'fixture-glm': 1, 'fixture-deepseek': 1 },
+  });
   assert.ok(firstHTTP > 0);
   assert.equal(measuredFallback, 1);
   const dir = `${c.ledger}.d`;

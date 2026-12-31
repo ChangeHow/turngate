@@ -10,7 +10,7 @@ import { baseURL, gatewayKey } from './gateway.js';
 
 const maxCallMs = 15 * 60 * 1000 + 30_000;
 const reads = new Map<string, 'loopback' | 'models' | 'usage' | 'quota'>([
-  ['/v1/week', 'usage'], ['/v1/week/today', 'usage'],
+  ['/v1/week', 'usage'], ['/v1/week/today', 'usage'], ['/v1/tools', 'usage'],
   ['/v1/usage/today', 'usage'],
   ['/health', 'loopback'], ['/v1/models', 'models'], ['/v1/usage', 'usage'], ['/v1/quota', 'quota'],
 ]);

@@ -190,6 +190,13 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 			g.writeQuotas(w, g.quotas(req.Context()), start)
 		case "/v1/usage", "/v1/usage/today":
 			g.stats.writeUsage(w, path == "/v1/usage/today", relay && req.Header.Get("Accept-Encoding") == "gzip")
+		case "/v1/tools":
+			report, err := g.stats.toolWeek(req.Context(), time.Now())
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			jsonOut(w, report)
 		case "/v1/week", "/v1/week/today":
 			if week := g.stats.week(req.Context(), time.Now(), path == "/v1/week/today"); week != nil {
 				jsonOut(w, week)

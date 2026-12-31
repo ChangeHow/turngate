@@ -12,6 +12,7 @@ function outcome(result: Awaited<ReturnType<typeof call>>): Outcome {
     return result.warning ? 'fallback' : 'ok';
   }
   if ('skills' in result) return result.skills ? 'ok' : 'unavailable';
+  if ('tools' in result) return !result.tools ? 'unavailable' : result.unsaved ? 'unsaved' : 'ok';
   if ('days' in result) return result.days ? 'ok' : 'unavailable';
   if ('today' in result) return !result.today ? 'unavailable' : result.unsaved ? 'unsaved' : 'ok';
   if ('quotas' in result) {
@@ -28,7 +29,7 @@ export function startService(env: NodeJS.ProcessEnv = process.env): Server {
   if (!dir || !token || !/^\d+$/.test(port ?? '')) throw Error('Launch through OpenChamber');
   const log = new Diagnostics(dir);
   const actions = { '/quota': 'native', '/status': 'status', '/edit': 'edit', '/refresh': 'refresh',
-    '/quotas': 'quotas', '/activity': 'activity', '/today': 'today', '/week': 'usage', '/skills': 'activity' } as const;
+    '/quotas': 'quotas', '/activity': 'activity', '/today': 'today', '/week': 'usage', '/skills': 'activity', '/tools': 'activity' } as const;
   const service = server(req => req.headers.authorization === `Bearer ${token}`, async (input, path) => {
     const start = performance.now();
     const action = actions[path];

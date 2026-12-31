@@ -11,7 +11,7 @@ import { baseURL, gatewayKey, getJSON, quotaProvider } from './dist/gateway.js';
 import { catalog, forClient } from './dist/compat/catalog.js';
 import { configuredVariants, openCode } from './dist/compat/opencode.js';
 import { registerProvider } from './dist/plugin/models.js';
-import { activity, readNativeUsage, readUsage, usageReader } from './dist/usage.js';
+import { activity, readNativeUsage, readUsage, toolReport, usageReader } from './dist/usage.js';
 import { call, listen } from './dist/bridge.js';
 import { startService } from './dist/service.js';
 import { Diagnostics } from './dist/diagnostics.js';
@@ -20,6 +20,24 @@ import { modelFolds } from './page/model-folds.ts';
 import { skillActivity } from './dist/plugin/skills.js';
 
 const key = 'synthetic-device-key-01234567890123456789';
+test('tool reports distinguish missing data, incomplete coverage and zero calls', () => {
+  const tools = Array.from({ length: 7 }, (_, i) => ({
+    date: `2026-12-2${i}`, requests: 4, complete: 1, partial: 1, unavailable: 0, unsupported: 0,
+    pending: 1, untracked: 1, withTools: 0, multiple: 0, calls: {}, models: {},
+  }));
+  const report = { tools, unsaved: true };
+  assert.deepEqual(toolReport(report), report);
+  assert.equal(toolReport().tools, null);
+  tools[6].requests++;
+  assert.equal(toolReport(report).tools, null);
+  tools[6].complete++;
+  Object.assign(tools[6], { calls: { read: 2 }, withTools: 1, multiple: 1 });
+  assert.equal(toolReport(report).tools, null);
+  tools[6].models = { model: 2 };
+  assert.deepEqual(toolReport(report), report);
+  tools[6].date = tools[5].date;
+  assert.equal(toolReport(report).tools, null);
+});
 const routes = [
   { id: 'gpt-test', vendor: 'gpt', path: '/responses' },
   { id: 'glm-test', vendor: 'glm', path: '/chat/completions' },

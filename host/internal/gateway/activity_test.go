@@ -23,6 +23,51 @@ func activityValue(t *testing.T, db *sql.DB, query string) int64 {
 	return n
 }
 
+func TestToolWeekCoverage(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 31, 0, 1, 0, 0, time.FixedZone("Host", 8*3600))
+	l := &ledger{path: filepath.Join(t.TempDir(), "usage.json"), days: map[string]map[string]counts{
+		"2026-12-30": {"glm": {Calls: 5}}, "2026-12-31": {"glm": {Calls: 1}},
+	}}
+	report, err := l.toolWeek(ctx, now)
+	if err != nil || report.Tools[5].Untracked != 5 {
+		t.Fatal(report, err)
+	}
+	dir, err := detailDir(l.path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openActivity(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	batch := activityBatch{}
+	for i, at := range []time.Time{now.AddDate(0, 0, -7), now.Add(-2 * time.Minute), now.Add(-2 * time.Minute), now} {
+		tools := &chatTools{toolResult: toolResult{seen: true, partial: i == 2}}
+		tools.add("read")
+		tools.add("private-name")
+		batch.add(settlement{bucket: bucket{at, usageKey{Vendor: "glm", Model: "glm-5"}, counts{Calls: 1}}, tools: tools})
+	}
+	if err := batch.commit(ctx, db, 1); err != nil {
+		t.Fatal(err)
+	}
+	report, err = l.toolWeek(ctx, now)
+	if err != nil || report.Tools[5].Pending != 2 || len(report.Tools[5].Calls) != 0 {
+		t.Fatal(report, err)
+	}
+	if err := commitTools(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	report, err = l.toolWeek(ctx, now)
+	d := report.Tools[5]
+	if err != nil || d.Complete != 1 || d.Partial != 1 || d.Untracked != 3 || d.WithTools != 1 ||
+		d.Multiple != 1 || d.Models["glm-5"] != 2 || d.Calls["other"] != 1 || d.Calls["read"] != 1 ||
+		len(d.Calls) != 2 || report.Tools[6].Complete != 1 {
+		t.Fatal(report, err)
+	}
+}
+
 func TestActivityCommitRecovery(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

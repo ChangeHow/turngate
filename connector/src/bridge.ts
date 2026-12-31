@@ -9,7 +9,7 @@ import type { Close, PagePath, PageResponses, QuotaResult } from './contracts.js
 type Command = '/quota' | Exclude<PagePath, '/export'>;
 type Result = QuotaResult | PageResponses[Exclude<PagePath, '/export'>];
 type Handle = (body: unknown, path: Command) => Promise<Result>;
-const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/quotas', '/today', '/activity', '/week', '/skills'];
+const commands: readonly Command[] = ['/quota', '/status', '/refresh', '/edit', '/quotas', '/today', '/activity', '/week', '/skills', '/tools'];
 
 export function server(authorize: (req: IncomingMessage) => boolean, handle: Handle,
   exportLogs?: () => Promise<PageResponses['/export']>): Server {

@@ -587,6 +587,14 @@ async function verify() {
   ]);
   assert.equal(today.Calls, 3);
   assert.equal(today.Measured, 3);
+  if (!tag || !/^v0\.(?:1\.\d+|2\.(?:[0-9]|1[0-3]))$/.test(tag)) {
+    const report = await page('/tools');
+    assert.equal(report.tools.length, 7);
+    assert.equal(report.tools.at(-1).date, ledger.today);
+    assert.equal(report.tools.at(-1).requests, today.Calls);
+    assert.equal(report.unsaved, false);
+    console.log('Tool report matches Host usage through the installed page service');
+  }
   // v0.2.4 introduced the shared daily activity and totals snapshot.
   if (!split && tag !== 'v0.2.2' && tag !== 'v0.2.3') assert.deepEqual(activity.summary.today, today);
   assert.equal(quotas.find(q => q.label === 'GLM').status, 'unavailable');

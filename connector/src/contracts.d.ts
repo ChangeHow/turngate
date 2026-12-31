@@ -77,7 +77,26 @@ export interface Skills {
   sessions: number;
   skills: { name: string; daily: number[]; previous: number | null; sessions: number }[] | null;
 }
+export interface ToolDay {
+  date: string;
+  requests: number;
+  complete: number;
+  partial: number;
+  unavailable: number;
+  unsupported: number;
+  pending: number;
+  untracked: number;
+  withTools: number;
+  multiple: number;
+  calls: Record<string, number>;
+  models: Record<string, number>;
+}
+export interface Tools {
+  tools: ToolDay[] | null;
+  unsaved: boolean;
+}
 export interface PageResponses {
+  '/tools': Tools;
   '/week': Week;
   '/skills': Skills;
   '/export': { file: string };

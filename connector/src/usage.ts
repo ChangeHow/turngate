@@ -1,6 +1,6 @@
 import { baseURL, getJSON, object, vendors } from './gateway.js';
 import type { Diagnostics } from './diagnostics.js';
-import type { Activity, DayTotals, Fetch, Quota, Today, UnknownObject, UsageResult, UsageWindow, Vendor, Week } from './contracts.js';
+import type { Activity, DayTotals, Fetch, Quota, Today, ToolDay, Tools, UnknownObject, UsageResult, UsageWindow, Vendor, Week } from './contracts.js';
 
 const labels = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
 const maxWindows = 32;
@@ -182,6 +182,40 @@ function native(quota: ResponseData, paired: boolean): UsageResult {
     ok: true, configured: true, usage: { windows },
     planLabel: rows.flat().length > maxWindows ? `Showing ${maxWindows} quota windows` : null,
   };
+}
+
+export function toolReport(data?: UnknownObject): Tools {
+  const missing = { tools: null, unsaved: false };
+  if (!Array.isArray(data?.tools) || data.tools.length !== 7 || typeof data.unsaved !== 'boolean') return missing;
+  const tools: ToolDay[] = [];
+  let previous: number | undefined;
+  for (const item of data.tools) {
+    const row = object(item);
+    if (!row || typeof row.date !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(row.date)) return missing;
+    const day = Date.parse(row.date);
+    if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== row.date ||
+        (previous !== undefined && day !== previous + 86400000)) return missing;
+    previous = day;
+    const fields = ['requests', 'complete', 'partial', 'unavailable', 'unsupported', 'pending', 'untracked', 'withTools', 'multiple'] as const;
+    const counts = {} as Pick<ToolDay, typeof fields[number]>;
+    for (const k of fields) {
+      const value = row[k];
+      if (!count(value)) return missing;
+      counts[k] = value;
+    }
+    const { requests, complete, partial, unavailable, unsupported, pending, untracked, withTools, multiple } = counts;
+    if (requests !== complete + partial + unavailable + unsupported + pending + untracked ||
+        multiple > withTools || withTools > complete) return missing;
+    const calls = object(row.calls), models = object(row.models);
+    const valid = (r?: UnknownObject): r is Record<string, number> => !!r &&
+      Object.entries(r).every(([name, n]) => /^[\w./:-]{1,128}$/.test(name) && count(n) && n > 0);
+    if (!valid(calls) || !valid(models)) return missing;
+    const sum = (r: Record<string, number>) => Object.values(r).reduce((a, b) => a + b, 0);
+    const total = sum(calls);
+    if (!count(total) || total !== sum(models) || total < withTools + multiple || (!withTools && total)) return missing;
+    tools.push({ date: row.date, ...counts, calls, models });
+  }
+  return { tools, unsaved: data.unsaved };
 }
 
 function week(data?: UnknownObject): Week {
