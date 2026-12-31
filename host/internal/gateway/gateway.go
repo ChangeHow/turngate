@@ -30,11 +30,11 @@ var modelID = regexp.MustCompile(`^[\w./:-]{1,128}$`)
 // A request keeps one routing generation. The two listeners, device checks,
 // HTTP client, diagnostics and ledger live across account changes.
 type routing struct {
-	models    []route
-	discovery *modelDiscovery
-	profile   accounts.Profile
-	legacy    *accounts.LegacySource
-	quota     atomic.Pointer[codexSnapshot]
+	configured *inventory
+	discovery  *modelDiscovery
+	profile    accounts.Profile
+	legacy     *accounts.LegacySource
+	quota      atomic.Pointer[codexSnapshot]
 }
 
 type gateway struct {
@@ -173,13 +173,14 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		case "/v1/models":
 			attempt := g.reloads.Load()
 			r := g.active.Load()
-			list := modelList{Data: r.models}
+			list := r.configured.list
 			if r.discovery != nil {
 				if !relay && req.URL.Query().Get("configured") == "1" {
 					// Only the loopback CLI needs the activation receipt.
 					list.Revision, list.Reloads, list.PID = &r.profile.Revision, attempt, g.pid
 				} else {
-					_, list = g.discover(req.Context(), r)
+					_, current := g.discover(req.Context(), r)
+					list = current.list
 				}
 			}
 			g.events.add("models", "", 200, time.Since(start))
@@ -190,7 +191,9 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		case "/v1/usage", "/v1/usage/today":
 			g.stats.writeUsage(w, path == "/v1/usage/today", relay && req.Header.Get("Accept-Encoding") == "gzip")
 		case "/v1/week", "/v1/week/today":
-			jsonOut(w, g.stats.week(time.Now(), path == "/v1/week/today"))
+			if week := g.stats.week(req.Context(), time.Now(), path == "/v1/week/today"); week != nil {
+				jsonOut(w, week)
+			}
 		case "/health":
 			jsonOut(w, map[string]bool{"ok": true})
 		default:
@@ -224,7 +227,7 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 	}
 	var model string
 	json.Unmarshal(obj["model"], &model)
-	current, r, status := g.resolve(req.Context(), path, model)
+	current, p, status := g.resolve(req.Context(), path, model)
 	if req.Context().Err() != nil {
 		return
 	}
@@ -238,9 +241,9 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 	case http.StatusOK:
 		// Identify the matched route even for a rejected request. Connector
 		// can attribute timings without inspecting an opaque model payload.
-		w.Header().Set("Turngate-Model", r.ID)
+		w.Header().Set("Turngate-Model", model)
 		tier := "standard"
-		if r.Vendor == "gpt" {
+		if p.vendor == "gpt" {
 			tier = requestedTier(obj)
 			switch tier {
 			case "fast":
@@ -249,14 +252,14 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 				w.Header().Set("Turngate-Service-Tier", "ultrafast")
 			}
 		}
-		upstream, err := r.adapter.request(req.Context(), obj, b)
+		upstream, err := p.request(req.Context(), obj, b)
 		if errors.Is(err, errAuthorization) {
-			g.events.add("upstream_auth_unavailable", r.Vendor, 503, time.Since(start))
+			g.events.add("upstream_auth_unavailable", p.vendor, 503, time.Since(start))
 			http.Error(w, "upstream authorization unavailable", 503)
 			return
 		}
 		if err != nil {
-			g.events.add("invalid_plan", r.Vendor, 400, time.Since(start))
+			g.events.add("invalid_plan", p.vendor, 400, time.Since(start))
 			http.Error(w, "invalid plan request", 400)
 			return
 		}
@@ -268,21 +271,21 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		if req.Context().Err() != nil {
 			return
 		}
-		group := current.billingFor(r, tier, upstream)
+		observation := current.begin(p, model, tier, upstream, &x)
 		if key := obj["prompt_cache_key"]; len(key) > 2 && key[0] == '"' {
 			x.cacheKey = true
 		}
-		x.codexSession = group.Provider == "codex" && upstream.Header.Get("Session-Id") != ""
+		x.codexSession = observation.group.Provider == "codex" && upstream.Header.Get("Session-Id") != ""
 		usage := counts{Calls: 1, Bytes: int64(len(b)), Failures: 1}
 		outcome, status := "upstream_transport", 502
 		defer func() {
 			end := time.Now()
-			failure := g.stats.record(end, group.usageKey, usage, &x)
+			failure := g.stats.submit(observation.Finish(end, usage))
 			x.persist = time.Since(end)
 			if failure != "" {
-				g.events.add(failure, r.Vendor, 0, x.persist)
+				g.events.add(failure, p.vendor, 0, x.persist)
 			}
-			g.events.model(outcome, status, group, end.Sub(start), usage, &x)
+			g.events.model(outcome, status, observation.group, end.Sub(start), usage, &x)
 		}()
 		dispatch := time.Now()
 		res, err := g.client.Do(upstream)
@@ -299,7 +302,7 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		}
 		x.headers = time.Since(dispatch)
 		defer res.Body.Close()
-		group.reportedPlan(res.Header.Get("X-Codex-Plan-Type"), "header")
+		observation.group.reportedPlan(res.Header.Get("X-Codex-Plan-Type"), "header")
 		status = res.StatusCode
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			x.stage = "rejected"
@@ -322,11 +325,7 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.WriteHeader(res.StatusCode)
-		observe := r.adapter.observe
-		if observe == nil {
-			observe = x.observeModelUsage
-		}
-		if !x.forward(w, res.Body, sse, &usage, group.observer(observe)) {
+		if !x.forward(w, res.Body, sse, &usage, observation.Observe) {
 			outcome = "interrupted"
 			if req.Context().Err() != nil {
 				outcome = "canceled"
@@ -387,21 +386,22 @@ func NewWithCodex(env func(string) string, source codexToken) (*gateway, error) 
 			return nil, err
 		}
 	} else {
-		models, err := g.configure(env, source)
+		configured, err := g.configure(env, source)
 		if err != nil {
 			return nil, err
 		}
-		g.active.Store(&routing{models: models})
+		g.active.Store(&routing{configured: configured})
 	}
 	stats, err := openLedger(env("USAGE_FILE"))
 	if err != nil {
 		return nil, err
 	}
 	g.stats = stats
+	stats.writer.events = &g.events
 	return g, nil
 }
 
-func (g *gateway) configure(env func(string) string, source codexToken) ([]route, error) {
+func (g *gateway) configure(env func(string) string, source codexToken) (*inventory, error) {
 	switch env("GLM_PLAN") {
 	case "", "coding", "api":
 	default:
@@ -412,28 +412,20 @@ func (g *gateway) configure(env func(string) string, source codexToken) ([]route
 		registry = maps.Clone(providers)
 		registry["gpt"] = func(env func(string) string) plan { return openAIPlan(env, source) }
 	}
-	models := catalog(env, registry)
-	if len(models) == 0 {
-		return nil, errors.New("configure model IDs and credentials")
+	configured, err := catalog(env, registry)
+	if err != nil {
+		return nil, err
 	}
-	seen := map[string]bool{}
 	access := map[string]bool{env("RELAY_KEY"): true}
 	for _, k := range g.keys {
 		access[k] = true
 	}
-	for _, r := range models {
-		if r.adapter.credential != "" && (access[r.adapter.credential] || g.devices != "" && devicekey.Reserved(r.adapter.credential)) {
+	for _, p := range configured.plans {
+		if p.credential != "" && (access[p.credential] || g.devices != "" && devicekey.Reserved(p.credential)) {
 			return nil, errors.New("vendor credentials must differ from relay and gateway keys")
 		}
-		if !modelID.MatchString(r.ID) {
-			return nil, errors.New("invalid model ID")
-		}
-		if seen[r.ID] {
-			return nil, errors.New("duplicate model ID")
-		}
-		seen[r.ID] = true
 	}
-	return models, nil
+	return configured, nil
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -14,8 +14,8 @@ import (
 func (g *gateway) Warm(ctx context.Context) error {
 	r := g.active.Load()
 	if r.discovery != nil {
-		_, list := g.discover(ctx, r)
-		if len(list.Data) == 0 || len(list.Stale) != 0 {
+		_, current := g.discover(ctx, r)
+		if len(current.list.Data) == 0 || len(current.list.Stale) != 0 {
 			return errors.New("catalog not ready")
 		}
 	}
@@ -39,7 +39,7 @@ func digest(v any) [32]byte {
 }
 
 func (r *routing) configDigest() [32]byte {
-	return digest([]any{r.profile, r.models})
+	return digest([]any{r.profile, r.configured.list.Data})
 }
 
 // Checkpoint runs behind the admission barrier, after all request defers
@@ -57,8 +57,8 @@ func (g *gateway) Checkpoint() (json.RawMessage, error) {
 	}
 	r := g.active.Load()
 	h := handoff{Config: r.configDigest(), Totals: digest(g.stats.days), Reloads: g.reloads.Load(), Quota: r.quota.Load()}
-	if d := r.discovery; d != nil {
-		h.Catalog, h.Next = d.latest.Load(), d.next
+	if d := r.discovery; d != nil && d.latest.Load() != nil {
+		h.Catalog, h.Next = &d.latest.Load().list, d.next
 	}
 	return json.Marshal(h)
 }
@@ -79,24 +79,28 @@ func (g *gateway) Adopt(data json.RawMessage) error {
 		return errors.New("account or models changed")
 	}
 	if h.Catalog != nil {
-		for i := range h.Catalog.Data {
-			m := &h.Catalog.Data[i]
-			for _, initial := range r.models {
-				if m.Vendor == initial.Vendor && m.Path == initial.Path {
-					m.adapter = initial.adapter
-					break
-				}
-			}
-			if m.adapter.endpoint == "" || !modelID.MatchString(m.ID) {
+		plans := make(map[string]*plan)
+		for name, p := range r.configured.plans {
+			plans[name] = p.withModels(nil)
+		}
+		for _, m := range h.Catalog.Data {
+			p := plans[m.Vendor]
+			if p == nil || p.protocol != m.Path || !p.accepts(m.ID) {
 				return errors.New("incompatible route")
 			}
+			p.models = append(p.models, m.model)
 		}
-		r.discovery.latest.Store(h.Catalog)
+		catalog, err := indexPlans(plans, h.Catalog.Stale)
+		if err != nil {
+			return err
+		}
+		r.discovery.latest.Store(catalog)
 		r.discovery.next = h.Next
 	}
 	r.quota.Store(h.Quota)
 	g.active.Store(r)
 	g.pid, g.stats = os.Getppid(), fresh.stats
+	g.stats.writer.events = &g.events
 	g.reloads.Store(h.Reloads)
 	return nil
 }

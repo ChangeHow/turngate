@@ -76,9 +76,9 @@ func (o UsageOptions) Print(path string, out io.Writer) error {
 		o.By = "tier"
 	}
 	switch o.By {
-	case "provider", "model", "tier":
+	case "provider", "model", "tier", "tool":
 	default:
-		return errors.New("--by must be provider, model or tier")
+		return errors.New("--by must be provider, model, tier or tool")
 	}
 	if o.Last < 0 || o.Last%time.Minute != 0 {
 		return errors.New("--last requires whole positive minutes")
@@ -185,6 +185,15 @@ func (o UsageOptions) report(path string, out io.Writer, now time.Time) error {
 		period = "Codex week"
 	}
 	bounded := o.Last > 0 || o.QuotaWeek
+	var tools toolSummary
+	if o.By == "tool" {
+		// Intake follows the ledger. Read it first so a concurrent write can
+		// only show up as a coverage gap, never as extra analyzed requests.
+		tools, err = o.toolSummary(dir, start, end, bounded)
+		if err != nil {
+			return errors.New("cannot read private tool statistics")
+		}
+	}
 	l, err := readLedger(path)
 	if err != nil {
 		return err
@@ -249,23 +258,38 @@ func (o UsageOptions) report(path string, out io.Writer, now time.Time) error {
 			}
 		}
 	}
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "Period\tVendor\tProvider\tPlan\tModel\tTier\tCalls\tFailed\tInterrupted\tMeasured\tInput\tOutput\tCached\tTokens\tCacheHit")
 	if bounded {
 		fmt.Fprintf(out, "Completed minutes: [%s, %s)\n", start.Format(time.RFC3339), end.Format(time.RFC3339))
-		all.write(w, period)
-	} else {
-		today.write(w, day)
-		all.write(w, "All time")
 	}
-	if err := w.Flush(); err != nil {
-		return err
+	if o.By == "tool" {
+		var requests int64
+		for _, c := range all {
+			requests += c.Calls
+		}
+		if err := tools.write(out, requests); err != nil {
+			return err
+		}
+	} else {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "Period\tVendor\tProvider\tPlan\tModel\tTier\tCalls\tFailed\tInterrupted\tMeasured\tInput\tOutput\tCached\tTokens\tCacheHit")
+		if bounded {
+			all.write(w, period)
+		} else {
+			today.write(w, day)
+			all.write(w, "All time")
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
 	}
 	if unassigned > 0 {
 		fmt.Fprintf(out, "Unattributed calls on these dates excluded: %d (no reliable minute, provider or model).\n", unassigned)
 	}
 	if unknown > 0 {
 		fmt.Fprintf(out, "Codex calls with unknown plan excluded: %d.\n", unknown)
+	}
+	if o.By == "tool" {
+		return nil
 	}
 	fmt.Fprintln(out, "Tokens = measured input + output; cached is included in input. Calls without usage are excluded from token totals.")
 	fmt.Fprintln(out, "CacheHit = recorded cached / measured input. Missing cache fields can understate it; '-' means no recorded hits or input.")

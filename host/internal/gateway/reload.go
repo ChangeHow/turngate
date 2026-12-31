@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/ChangeHow/turngate/host/internal/accounts"
 )
@@ -11,10 +13,11 @@ func (g *gateway) Wait(ctx context.Context) error {
 	// A canceled quota handler may return before a reader finishes entering
 	// the shared token source. Join those readers before its final rotation.
 	g.quotaReads.Wait()
+	err := g.stats.drain(ctx)
 	if source := g.active.Load().legacy; source != nil {
-		return source.Wait(ctx)
+		return errors.Join(err, source.Wait(ctx))
 	}
-	return nil
+	return err
 }
 
 // Reload is called at managed startup and by the local signal handler.
@@ -49,7 +52,7 @@ func (g *gateway) Reload() error {
 		}
 		source = next.legacy.Token
 	}
-	next.models, err = g.configure(p.Env(g.env), source)
+	next.configured, err = g.configure(p.Env(g.env), source)
 	if err != nil {
 		return err
 	}
@@ -77,23 +80,22 @@ func (r *routing) keepCatalog(old *routing) {
 	if last == nil {
 		return
 	}
-	a, b := old.profile, r.profile
-	keep := map[string]bool{
-		"glm":      a.GLM == b.GLM,
-		"deepseek": a.DeepSeek == b.DeepSeek,
-		"gpt": a.OpenAI == b.OpenAI && a.Codex == b.Codex && a.Legacy == b.Legacy &&
-			a.AccountID == b.AccountID && a.GPTModels == b.GPTModels,
-	}
-	list := modelList{Data: []route{}}
-	for _, m := range r.models {
-		if !keep[m.Vendor] {
-			list.Data = append(list.Data, m)
+	plans := maps.Clone(r.configured.plans)
+	var stale []string
+	for vendor, p := range plans {
+		prev := old.configured.plans[vendor]
+		if prev == nil || prev.provider != p.provider || prev.credential != p.credential || !slices.Equal(prev.models, p.models) {
+			continue
+		}
+		if p.provider == "codex" && (r.profile.Legacy != old.profile.Legacy || r.profile.AccountID != old.profile.AccountID) {
+			continue
+		}
+		plans[vendor] = p.withModels(last.plans[vendor].models)
+		if slices.Contains(last.list.Stale, vendor) {
+			stale = append(stale, vendor)
 		}
 	}
-	for _, m := range last.Data {
-		if keep[m.Vendor] {
-			list.Data = append(list.Data, m)
-		}
+	if next, err := indexPlans(plans, stale); err == nil {
+		r.discovery.latest.Store(next)
 	}
-	r.discovery.latest.Store(&list)
 }

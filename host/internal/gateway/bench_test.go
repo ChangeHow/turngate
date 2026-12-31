@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,14 +46,33 @@ func fixture(t testing.TB, size int) []byte {
 }
 
 func benchGateway(t testing.TB, up string) *gateway {
+	return fixtureGatewayForModel(t, up, "fixture")
+}
+
+func fixtureCatalog(t testing.TB, env map[string]string, registry map[string]providerFactory) *inventory {
+	t.Helper()
+	c, err := catalog(func(k string) string { return env[k] }, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func fixtureGatewayForModel(t testing.TB, up, id string) *gateway {
 	t.Helper()
 	stats, err := openLedger(filepath.Join(t.TempDir(), "usage.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	g := &gateway{keys: []string{benchKey}, stats: stats, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}}
-	g.active.Store(&routing{models: []route{{ID: "fixture", Vendor: "deepseek", Path: "/chat/completions",
-		adapter: plan{endpoint: up, credential: "upstream-test-only", prepare: chatUsage}}}})
+	stats.writer.events = &g.events
+	t.Cleanup(func() { g.stats.drain(context.Background()) })
+	configured := fixtureCatalog(t, map[string]string{"DEEPSEEK_MODELS": id}, map[string]providerFactory{
+		"deepseek": func(func(string) string) plan {
+			return plan{protocol: "/chat/completions", endpoint: up, credential: "upstream-test-only", prepare: chatUsage}
+		},
+	})
+	g.active.Store(&routing{configured: configured})
 	return g
 }
 

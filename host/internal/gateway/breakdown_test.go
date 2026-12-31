@@ -78,6 +78,16 @@ func TestBreakdownSurvivesRestartAndRecoversAcrossMidnight(t *testing.T) {
 	if _, err := openLedger(path); err == nil {
 		t.Fatal("missing ledger silently reset while daily details still exist")
 	}
+	// A partial restore may leave only the analysis store. Starting usage
+	// from zero would mix new totals with unrelated historic tool counts.
+	for _, f := range []string{file, filepath.Join(path+".d", "2026-12-02.json")} {
+		if err := os.Remove(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := openLedger(path); err == nil {
+		t.Fatal("missing ledger silently reset while analysis history still exists")
+	}
 }
 
 func TestMismatchedBreakdownDoesNotReplaceHistory(t *testing.T) {

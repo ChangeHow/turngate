@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"net/http"
@@ -56,9 +55,9 @@ type billing struct {
 	conflict bool
 }
 
-func (r *routing) billingFor(m route, tier string, req *http.Request) billing {
+func (r *routing) billingFor(p *plan, model, tier string, req *http.Request) billing {
 	b := billing{usageKey: usageKey{
-		Vendor: m.Vendor, Provider: cmp.Or(m.adapter.provider, m.Vendor), Model: m.ID, Tier: tier,
+		Vendor: p.vendor, Provider: cmp.Or(p.provider, p.vendor), Model: model, Tier: tier,
 	}}
 	if b.Provider != "codex" {
 		return b
@@ -86,26 +85,6 @@ func (b *billing) reportedPlan(value, source string) {
 		b.conflict = true
 	}
 	b.Plan, b.source = plan, source
-}
-
-func (b *billing) observer(observe observeUsage) observeUsage {
-	if b.Provider != "codex" {
-		return observe
-	}
-	return func(data []byte, name string, c *counts) responseState {
-		// The subscription reported on this stream is more specific than
-		// a previous quota observation. Never read plan fields on deltas.
-		if name == "codex.rate_limits" || bytes.Contains(data, []byte(`"codex.rate_limits"`)) {
-			var e struct {
-				Type string `json:"type"`
-				Plan string `json:"plan_type"`
-			}
-			if json.Unmarshal(data, &e) == nil && cmp.Or(e.Type, name) == "codex.rate_limits" {
-				b.reportedPlan(e.Plan, "event")
-			}
-		}
-		return observe(data, name, c)
-	}
 }
 
 func requestedTier(obj map[string]json.RawMessage) string {

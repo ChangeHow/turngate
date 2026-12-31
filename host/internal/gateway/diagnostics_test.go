@@ -86,8 +86,7 @@ func TestInterruptedTransferDiagnostics(t *testing.T) {
 		{"device write", "interrupted", "write", strings.NewReader(partial + "data: [DONE]\n\n")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := benchGateway(t, "https://fixture.test")
-			g.active.Load().models[0].ID = "deepseek-v4-pro-private"
+			g := fixtureGatewayForModel(t, "https://fixture.test", "deepseek-v4-pro-private")
 			g.client.Transport = fixtureHTTP(func(*http.Request) *http.Response {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(tc.body)}
 			})

@@ -4,15 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/ChangeHow/turngate/host/internal/accounts"
 )
 
 type modelList struct {
@@ -26,56 +24,60 @@ type modelList struct {
 type modelDiscovery struct {
 	refreshing chan struct{}
 	next       time.Time
-	latest     atomic.Pointer[modelList]
+	latest     atomic.Pointer[inventory]
 }
 
-func (r *routing) snapshot() modelList {
+func (r *routing) snapshot() *inventory {
 	if r.discovery != nil {
-		if list := r.discovery.latest.Load(); list != nil {
-			return *list
+		if current := r.discovery.latest.Load(); current != nil {
+			return current
 		}
 	}
-	return modelList{Data: r.models}
+	return r.configured
 }
 
-func (l modelList) find(path, id string) (route, bool) {
-	for _, r := range l.Data {
-		if id == r.ID && path == "/v1"+r.Path {
-			return r, true
+func (c *inventory) find(path, id string) *plan {
+	if p := c.byID[id]; p != nil && path == "/v1"+p.protocol {
+		return p
+	}
+	return nil
+}
+
+func (c *inventory) candidate(path, id string) string {
+	for name, p := range c.plans {
+		if path == "/v1"+p.protocol && p.accepts != nil && p.accepts(id) {
+			return name
 		}
 	}
-	return route{}, false
+	return ""
 }
 
 // A device can submit a cached picker choice before its first GET /models.
 // Only a managed miss joins discovery; never retry a model submission.
-func (g *gateway) resolve(ctx context.Context, path, id string) (*routing, route, int) {
+func (g *gateway) resolve(ctx context.Context, path, id string) (*routing, *plan, int) {
 	current := g.active.Load()
-	if r, ok := current.snapshot().find(path, id); ok {
-		return current, r, http.StatusOK
+	if p := current.snapshot().find(path, id); p != nil {
+		return current, p, http.StatusOK
 	}
 	if current.discovery == nil || !modelID.MatchString(id) {
-		return nil, route{}, http.StatusNotFound
+		return nil, nil, http.StatusNotFound
 	}
-	vendor := catalogVendor(id)
-	if vendor == "" || !slices.ContainsFunc(current.models, func(m route) bool {
-		return m.Vendor == vendor && path == "/v1"+m.Path
-	}) {
-		return nil, route{}, http.StatusNotFound
+	if current.configured.candidate(path, id) == "" {
+		return nil, nil, http.StatusNotFound
 	}
-	current, list := g.discover(ctx, current)
-	if r, ok := list.find(path, id); ok {
-		return current, r, http.StatusOK
+	current, catalog := g.discover(ctx, current)
+	if p := catalog.find(path, id); p != nil {
+		return current, p, http.StatusOK
 	}
-	if slices.Contains(list.Stale, vendor) {
-		return nil, route{}, http.StatusServiceUnavailable
+	if slices.Contains(catalog.list.Stale, current.configured.candidate(path, id)) {
+		return nil, nil, http.StatusServiceUnavailable
 	}
-	return nil, route{}, http.StatusNotFound
+	return nil, nil, http.StatusNotFound
 }
 
 // An account can change while a vendor is still answering. Never send a
 // superseded generation to a picker that will cache it for another minute.
-func (g *gateway) discover(parent context.Context, current *routing) (*routing, modelList) {
+func (g *gateway) discover(parent context.Context, current *routing) (*routing, *inventory) {
 	deadline := time.Now().Add(5 * time.Second)
 	for parent.Err() == nil && time.Now().Before(deadline) {
 		list := g.refreshCatalog(parent, current, deadline)
@@ -90,20 +92,15 @@ func (g *gateway) discover(parent context.Context, current *routing) (*routing, 
 
 // A waiter can exhaust its deadline before it sees any discovery result
 // for the current account. Its fallback cannot confirm a missing model.
-func (r *routing) unavailable() modelList {
-	list := modelList{Data: r.snapshot().Data}
-	for _, m := range r.models {
-		if !slices.Contains(list.Stale, m.Vendor) {
-			list.Stale = append(list.Stale, m.Vendor)
-		}
-	}
-	sort.Strings(list.Stale)
-	return list
+func (r *routing) unavailable() *inventory {
+	c := *r.snapshot()
+	c.list.Stale = slices.Sorted(maps.Keys(c.plans))
+	return &c
 }
 
 // Coalesce simultaneous workspace reads without holding up generation or
 // quota requests. Only a complete, immutable snapshot reaches the router.
-func (g *gateway) refreshCatalog(parent context.Context, current *routing, deadline time.Time) modelList {
+func (g *gateway) refreshCatalog(parent context.Context, current *routing, deadline time.Time) *inventory {
 	d := current.discovery
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
@@ -121,50 +118,42 @@ func (g *gateway) refreshCatalog(parent context.Context, current *routing, deadl
 	if g.active.Load() != current || time.Now().Before(d.next) {
 		return current.snapshot()
 	}
-	plans := map[string]plan{}
-	for _, r := range current.models {
-		plans[r.Vendor] = r.adapter
-	}
+	plans := maps.Clone(current.snapshot().plans)
 	type result struct {
 		vendor string
-		routes []route
+		models []model
 	}
 	results := make(chan result, len(plans))
 	for vendor, p := range plans {
 		go func() {
 			start := time.Now()
-			routes := vendorRoutes(ctx, g.client, vendor, p)
+			models := p.fetchModels(ctx, g.client)
 			event := "catalog_ok"
-			if routes == nil {
+			if models == nil {
 				event = "catalog_unavailable"
 			}
 			g.events.add(event, vendor, 0, time.Since(start))
-			results <- result{vendor, routes}
+			results <- result{vendor, models}
 		}()
 	}
-	list := modelList{Data: []route{}}
-	replaced := map[string]bool{}
+	var stale []string
 	for range plans {
 		res := <-results
-		if res.routes == nil {
-			list.Stale = append(list.Stale, res.vendor)
+		if res.models == nil {
+			stale = append(stale, res.vendor)
 			continue
 		}
-		replaced[res.vendor] = true
-		list.Data = append(list.Data, res.routes...)
+		plans[res.vendor] = plans[res.vendor].withModels(res.models)
 	}
-	for _, r := range current.snapshot().Data {
-		if !replaced[r.Vendor] {
-			list.Data = append(list.Data, r)
-		}
+	next, err := indexPlans(plans, stale)
+	if err != nil {
+		next = current.unavailable()
 	}
-	sort.Slice(list.Data, func(i, j int) bool { return list.Data[i].ID < list.Data[j].ID })
-	sort.Strings(list.Stale)
-	if parent.Err() == nil {
-		d.latest.Store(&list)
+	if parent.Err() == nil && g.active.Load() == current {
+		d.latest.Store(next)
 		d.next = time.Now().Add(30 * time.Second)
 	}
-	return list
+	return next
 }
 
 // The API catalog includes speech, image, realtime and other non-Responses
@@ -176,55 +165,30 @@ var (
 	glmID           = regexp.MustCompile(`^glm-[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
-func catalogVendor(id string) string {
-	switch {
-	case deepSeekID.MatchString(id):
-		return "deepseek"
-	case glmID.MatchString(id):
-		return "glm"
-	case accounts.ValidateModels(id) == nil:
-		return "gpt"
-	}
-	return ""
-}
-
 // Login only needs the IDs. Limits are refreshed with the account catalog.
-func modelIDs(ctx context.Context, client *http.Client, vendor string, p plan) []string {
-	routes := vendorRoutes(ctx, client, vendor, p)
-	if routes == nil {
+func (p plan) modelIDs(ctx context.Context, client *http.Client) []string {
+	models := p.fetchModels(ctx, client)
+	if models == nil {
 		return nil
 	}
-	ids := make([]string, len(routes))
-	for i, r := range routes {
-		ids[i] = r.ID
+	ids := make([]string, len(models))
+	for i, m := range models {
+		ids[i] = m.ID
 	}
 	return ids
 }
 
 // A nil result means the catalog could not be read. An explicit empty
 // catalog withdraws the vendor's routes. Never copy upstream model settings.
-func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p plan) []route {
-	codex := vendor == "gpt" && p.authorize != nil
-	var endpoint string
-	switch {
-	case codex:
-		endpoint = "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0"
-	case vendor == "gpt":
-		endpoint = "https://api.openai.com/v1/models"
-	case vendor == "deepseek":
-		endpoint = "https://api.deepseek.com/models"
-	case vendor == "glm":
-		// Use the same billing surface as generation, never the general API
-		// catalog for a Coding Plan subscription.
-		endpoint = strings.TrimSuffix(p.endpoint, "/chat/completions") + "/models"
-	default:
+func (p plan) fetchModels(ctx context.Context, client *http.Client) []model {
+	if p.modelURL == "" || p.accepts == nil {
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.modelURL, nil)
 	if err != nil {
 		return nil
 	}
-	if codex {
+	if p.authorize != nil {
 		if p.authorize(req) != nil {
 			return nil
 		}
@@ -254,20 +218,20 @@ func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p pla
 	if err != nil || len(body) > limit || json.Unmarshal(body, &catalog) != nil {
 		return nil
 	}
-	routes := []route{}
+	models := []model{}
 	seen := map[string]bool{}
 	key := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 	add := func(id string, inputLimit int) {
 		if !modelID.MatchString(id) || seen[id] || strings.Contains(id, key) || strings.Contains(id, "sk-turngate-") {
 			return
 		}
-		if catalogVendor(id) != vendor || vendor == "gpt" && !codex && (!responsesFamily.MatchString(id) || otherAPI.MatchString(id)) {
+		if !p.accepts(id) || p.provider == "openai-api" && (!responsesFamily.MatchString(id) || otherAPI.MatchString(id)) {
 			return
 		}
 		seen[id] = true
-		routes = append(routes, route{ID: id, Path: p.protocol, Vendor: vendor, InputLimit: inputLimit, adapter: p})
+		models = append(models, model{ID: id, InputLimit: inputLimit})
 	}
-	if codex {
+	if p.provider == "codex" {
 		if catalog.Models == nil {
 			return nil
 		}
@@ -291,5 +255,5 @@ func vendorRoutes(ctx context.Context, client *http.Client, vendor string, p pla
 			}
 		}
 	}
-	return routes
+	return models
 }

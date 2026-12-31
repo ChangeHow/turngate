@@ -19,10 +19,13 @@ const maxObservedBody = 32 << 20
 type counts struct{ Calls, Failures, Interrupted, Measured, Input, Output, Cached, Bytes int64 }
 type ledger struct {
 	sync.Mutex
-	path    string
-	days    map[string]map[string]counts
-	details map[string]*detailDay
-	unsaved bool
+	path     string
+	days     map[string]map[string]counts
+	details  map[string]*detailDay
+	unsaved  bool
+	writer   ledgerWriter
+	timingMu sync.Mutex
+	staged   <-chan struct{} // only weekly timing reads need the current intake
 }
 
 // The Host and CLI surface these errors directly. Keep paths and file
@@ -38,7 +41,7 @@ func openLedger(path string) (*ledger, error) {
 }
 
 func readLedger(path string) (*ledger, error) {
-	dates, detailErr := detailDates(path)
+	dates, activity, detailErr := detailHistory(path)
 	l := &ledger{path: path, days: map[string]map[string]counts{}}
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -47,8 +50,8 @@ func readLedger(path string) (*ledger, error) {
 		if detailErr != nil {
 			return nil, errors.New("cannot check private usage directory for existing history")
 		}
-		if len(dates) != 0 {
-			return nil, errors.New("missing usage ledger for existing daily aggregates")
+		if len(dates) != 0 || activity {
+			return nil, errors.New("missing usage ledger for existing aggregates")
 		}
 		return l, nil
 	}
@@ -126,15 +129,20 @@ func (l *ledger) writeUsage(w http.ResponseWriter, delta, compress bool) {
 	w.Write(b)
 }
 
-func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfer) string {
-	l.Lock()
-	defer l.Unlock()
-	day := at.Format(time.DateOnly)
-	if l.days[day] == nil {
-		l.days[day] = map[string]counts{}
+// Keep both projections current for older readers and for a rollback. The
+// writer holds the ledger lock and coalesces all ready settlements; a retry
+// rewrites absolute totals.
+func (l *ledger) saveUsage(batch []submission) string {
+	var day string
+	for _, job := range batch {
+		b := job.bucket
+		day = b.Minute.Format(time.DateOnly)
+		if l.days[day] == nil {
+			l.days[day] = map[string]counts{}
+		}
+		l.days[day][b.Vendor] = l.days[day][b.Vendor].plus(b.counts)
+		l.addDetail(day, b)
 	}
-	l.days[day][key.Vendor] = l.days[day][key.Vendor].plus(c)
-	l.addDetail(day, bucket{at.Truncate(time.Minute), key, c})
 	// Commit the backwards-compatible totals first. A crash between renames
 	// can leave unattributed usage, never extra calls in a breakdown.
 	l.unsaved = true
@@ -145,11 +153,6 @@ func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfe
 		return "usage_details_failed"
 	}
 	l.unsaved = false
-	if len(stream) > 0 && stream[0].firstText > 0 && c.Failures == 0 {
-		if err := l.recordTiming(day, key.Vendor, c, stream[0], at); err != nil {
-			return "usage_timing_failed"
-		}
-	}
 	return ""
 }
 
@@ -187,6 +190,10 @@ func saveJSON(path string, data any) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
+	return syncDirectory(dir)
+}
+
+func syncDirectory(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -229,32 +236,11 @@ func terminalEvent(name string) responseState {
 	}
 }
 
-// observeUsage inspects one full JSON payload without changing forwarded
-// bytes. It may replace the token snapshot or flag a model failure before
-// delivery ends. Calls and Bytes belong to the request handler.
-type observeUsage func(data []byte, event string, c *counts) responseState
-
 func (x *transfer) observeModelUsage(data []byte, name string, c *counts) responseState {
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 || data[0] != '{' {
-		return responseInvalid
-	}
-	var e struct {
-		Type, Status string
-		Delta        json.RawMessage
-		Error        *struct{}
-		Usage        json.RawMessage
-		Choices      []struct {
-			Delta  struct{ Content json.RawMessage }
-			Finish string `json:"finish_reason"`
-		}
-		Response struct {
-			Usage json.RawMessage
-		}
-	}
-	if json.Unmarshal(data, &e) != nil {
-		return responseInvalid
-	}
+	return (&observation{stream: x}).Observe(data, name, c)
+}
+
+func (x *transfer) observeFrame(e *responseFrame, name string, c *counts) responseState {
 	if x.firstText == 0 && !x.start.IsZero() {
 		text := func(b []byte) bool { return len(b) > 2 && b[0] == '"' }
 		if (e.Type == "response.output_text.delta" || name == "response.output_text.delta") && text(e.Delta) {
@@ -395,6 +381,7 @@ func (x *transfer) forward(w http.ResponseWriter, body io.Reader, sse bool, c *c
 	}
 	var buf [32 << 10]byte
 	stream := eventStream{counts: c, observe: observe, firstLine: true, state: responseOpen}
+	defer func() { x.skipped = stream.skipped }()
 	controller := http.NewResponseController(w)
 	for {
 		at := time.Now()
@@ -443,14 +430,14 @@ func (x *transfer) forward(w http.ResponseWriter, body io.Reader, sse bool, c *c
 }
 
 type eventStream struct {
-	counts            *counts
-	observe           observeUsage
-	line, data        []byte
-	name              string
-	firstLine, skipLF bool
-	hasData, overflow bool
-	seenEvent         bool
-	state             responseState
+	counts             *counts
+	observe            observeUsage
+	line, data         []byte
+	name               string
+	firstLine, skipLF  bool
+	hasData, overflow  bool
+	seenEvent, skipped bool
+	state              responseState
 }
 
 func (s *eventStream) consume(p []byte) {
@@ -527,7 +514,7 @@ func (s *eventStream) dispatch() {
 		case s.overflow:
 			// Observation is bounded even when the intact frame is much
 			// larger. An explicit SSE event name can still mark its end.
-			s.state = named
+			s.state, s.skipped = named, true
 		case bytes.Equal(bytes.TrimSpace(s.data), []byte("[DONE]")):
 			s.state = responseComplete
 		default:

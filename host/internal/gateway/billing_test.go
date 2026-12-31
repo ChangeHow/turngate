@@ -169,7 +169,7 @@ func TestCodexPlanEvidence(t *testing.T) {
 				"GPT_MODELS": "gpt-6.2-astra", "CODEX_ACCOUNT_ID": tc.account,
 				"CODEX_ACCESS_TOKEN": "x." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".x",
 			}
-			g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+			g.active.Load().configured = fixtureCatalog(t, env, providers)
 			if tc.quotaAge != 0 {
 				g.active.Load().quota.Store(&codexSnapshot{Observed: time.Now().Add(-tc.quotaAge), Plan: "pro"})
 			}
@@ -206,7 +206,7 @@ func TestCodexPlanEvidence(t *testing.T) {
 func TestPrivateUsageDirectoryFailureAndRecovery(t *testing.T) {
 	g := benchGateway(t, "")
 	env := map[string]string{"GPT_MODELS": "gpt-6.1-terra", "CODEX_ACCESS_TOKEN": "fixture-only"}
-	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().configured = fixtureCatalog(t, env, providers)
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		data := response
 		if r.Method == "GET" {
@@ -263,7 +263,7 @@ func TestGLMBillingPaths(t *testing.T) {
 	})
 	for _, plan := range []string{"coding", "api"} {
 		env := map[string]string{"GLM_MODELS": "glm-5.4", "GLM_API_KEY": "private-glm-key", "GLM_PLAN": plan}
-		g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+		g.active.Load().configured = fixtureCatalog(t, env, providers)
 		callGateway(g, "/v1/chat/completions", benchKey, `{"model":"glm-5.4","stream":true}`)
 	}
 	var out bytes.Buffer

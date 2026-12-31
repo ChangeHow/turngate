@@ -29,7 +29,7 @@ func TestWeeklyTimingAndMinutePeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	days := l.week(at, false).(map[string]any)["days"].(map[string]map[string]performance)
+	days := l.week(t.Context(), at, false).(map[string]any)["days"].(map[string]map[string]performance)
 	p := days["2026-12-30"]["glm"]
 	if len(days) != 7 || p.TTFT == nil || *p.TTFT != 250 || p.TPS == nil || *p.TPS != 40 || p.QPM == nil || *p.QPM != 4 {
 		t.Fatalf("weekly metrics: %+v", p)

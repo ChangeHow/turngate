@@ -17,7 +17,7 @@ import (
 func TestCodexCacheFieldsAcrossEncodings(t *testing.T) {
 	g := benchGateway(t, "")
 	env := map[string]string{"GPT_MODELS": "gpt-6.2-astra", "CODEX_ACCESS_TOKEN": "fixture"}
-	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().configured = fixtureCatalog(t, env, providers)
 	body := []byte(`{"model":"gpt-6.2-astra","input":"synthetic","prompt_cache_key":"private-fixture","stream":true}`)
 	var gz bytes.Buffer
 	w := gzip.NewWriter(&gz)

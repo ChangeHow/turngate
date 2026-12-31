@@ -33,21 +33,18 @@ func (g *gateway) quotas(parent context.Context) map[string]allowance {
 	}
 	current := g.active.Load()
 	started := time.Now()
-	models := current.models
-	ch := make(chan result, len(models))
+	plans := current.configured.plans
+	ch := make(chan result, len(plans))
 	pending := 0
-	for _, r := range models {
-		if _, ok := out[r.Vendor]; ok {
-			continue
-		}
-		read := r.adapter.allowance
+	for vendor, p := range plans {
+		read := p.allowance
 		if read == nil {
-			out[r.Vendor] = allowance{Status: "unsupported"}
+			out[vendor] = allowance{Status: "unsupported"}
 			continue
 		}
-		out[r.Vendor] = allowance{Status: "unavailable"}
+		out[vendor] = allowance{Status: "unavailable"}
 		pending++
-		g.quotaReads.Go(func() { ch <- result{r.Vendor, read(ctx, g.client)} })
+		g.quotaReads.Go(func() { ch <- result{vendor, read(ctx, g.client)} })
 	}
 collect:
 	for range pending {

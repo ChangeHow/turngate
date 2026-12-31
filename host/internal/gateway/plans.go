@@ -7,9 +7,12 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ChangeHow/turngate/host/internal/accounts"
 )
 
 type codexToken func(context.Context) (string, error)
@@ -18,16 +21,29 @@ var errAuthorization = errors.New("upstream authorization unavailable")
 
 var codexSessionID = regexp.MustCompile(`^[\w.:-]{1,64}$`)
 
-// A plan owns the wire differences for one upstream. The gateway alone
-// dispatches requests and commits observations to the ledger.
+// A published plan is immutable. Refreshing its models never changes the
+// credentials, billing path or parser of an in-flight request.
 type plan struct {
-	provider             string
+	vendor, provider     string
+	models               []model
+	modelURL             string
+	accepts              func(string) bool
 	protocol             string
 	endpoint, credential string
 	authorize            func(*http.Request) error
 	prepare              func(map[string]json.RawMessage, bool) error
 	allowance            readQuota
 	observe              observeUsage
+}
+
+type model struct {
+	ID         string `json:"id"`
+	InputLimit int    `json:"inputLimit,omitempty"`
+}
+
+func (p plan) withModels(models []model) *plan {
+	p.models = models
+	return &p
 }
 
 type providerFactory func(func(string) string) plan
@@ -60,36 +76,68 @@ func VerifyLogin(vendor string, env func(string) string) (string, error) {
 	if vendor != "gpt" || p.credential == "" {
 		return "", errors.New("missing provider credentials")
 	}
-	ids := modelIDs(context.Background(), client, vendor, p)
+	ids := p.modelIDs(context.Background(), client)
 	if len(ids) == 0 {
 		return "", errors.New("未读取到可用的 GPT 模型，请检查账号权限和网络后重新登录。原配置保持不变")
 	}
 	return strings.Join(ids, ","), nil
 }
 
+// Only the public projection crosses the wire or the worker handoff.
 type route struct {
-	ID         string `json:"id"`
-	Path       string `json:"path"`
-	Vendor     string `json:"vendor"`
-	InputLimit int    `json:"inputLimit,omitempty"`
-	adapter    plan
+	model
+	Path   string `json:"path"`
+	Vendor string `json:"vendor"`
 }
 
-func catalog(env func(string) string, registry map[string]providerFactory) []route {
-	var out []route
+type inventory struct {
+	plans map[string]*plan
+	byID  map[string]*plan
+	list  modelList
+}
+
+func catalog(env func(string) string, registry map[string]providerFactory) (*inventory, error) {
+	plans := make(map[string]*plan)
 	for name, factory := range registry {
 		p := factory(env)
 		if p.credential == "" && p.authorize == nil {
 			continue
 		}
+		p.vendor = name
 		for _, id := range strings.Split(env(strings.ToUpper(name)+"_MODELS"), ",") {
 			if id = strings.TrimSpace(id); id != "" {
-				out = append(out, route{ID: id, Path: p.protocol, Vendor: name, adapter: p})
+				p.models = append(p.models, model{ID: id})
 			}
 		}
+		if len(p.models) != 0 {
+			plans[name] = &p
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	if len(plans) == 0 {
+		return nil, errors.New("configure model IDs and credentials")
+	}
+	return indexPlans(plans, nil)
+}
+
+// Build the lookup table and picker together, including an explicit [] after
+// withdrawal. Empty plans can still refresh and answer quota requests.
+func indexPlans(plans map[string]*plan, stale []string) (*inventory, error) {
+	c := &inventory{plans: plans, byID: make(map[string]*plan), list: modelList{Data: []route{}, Stale: stale}}
+	for _, p := range plans {
+		for _, m := range p.models {
+			if !modelID.MatchString(m.ID) || m.InputLimit < 0 {
+				return nil, errors.New("invalid model ID or limit")
+			}
+			if c.byID[m.ID] != nil {
+				return nil, errors.New("duplicate model ID")
+			}
+			c.byID[m.ID] = p
+			c.list.Data = append(c.list.Data, route{m, p.protocol, p.vendor})
+		}
+	}
+	sort.Slice(c.list.Data, func(i, j int) bool { return c.list.Data[i].ID < c.list.Data[j].ID })
+	slices.Sort(stale)
+	return c, nil
 }
 
 func (p plan) request(ctx context.Context, obj map[string]json.RawMessage, raw []byte) (*http.Request, error) {
@@ -141,6 +189,8 @@ func openAI(env func(string) string) plan {
 
 func openAIPlan(env func(string) string, source codexToken) plan {
 	p := plan{provider: "openai-api", protocol: "/responses", endpoint: "https://api.openai.com/v1/responses", credential: env("OPENAI_API_KEY")}
+	p.modelURL = "https://api.openai.com/v1/models"
+	p.accepts = func(id string) bool { return accounts.ValidateModels(id) == nil }
 	token := env("CODEX_ACCESS_TOKEN")
 	subscription := token != "" || source != nil
 	p.prepare = func(obj map[string]json.RawMessage, stream bool) error {
@@ -167,6 +217,7 @@ func openAIPlan(env func(string) string, source codexToken) plan {
 	}
 	p.provider = "codex"
 	p.endpoint = "https://chatgpt.com/backend-api/codex/responses"
+	p.modelURL = "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0"
 	p.credential = token
 	account := env("CODEX_ACCOUNT_ID")
 	p.authorize = func(req *http.Request) error {
@@ -212,14 +263,19 @@ func zhipu(env func(string) string) plan {
 	if env("GLM_PLAN") == "api" {
 		p.provider = "glm-api"
 		p.endpoint = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
-		return p
+	} else {
+		p.allowance = quotaReader("https://open.bigmodel.cn/api/monitor/usage/quota/limit", p.credential, nil, glmQuota)
 	}
-	p.allowance = quotaReader("https://open.bigmodel.cn/api/monitor/usage/quota/limit", p.credential, nil, glmQuota)
+	// Coding subscriptions and the general API have different catalogs.
+	p.modelURL = strings.TrimSuffix(p.endpoint, "/chat/completions") + "/models"
+	p.accepts = glmID.MatchString
 	return p
 }
 
 func deepSeek(env func(string) string) plan {
 	p := plan{provider: "deepseek", protocol: "/chat/completions", endpoint: "https://api.deepseek.com/chat/completions", credential: env("DEEPSEEK_API_KEY"), prepare: chatUsage}
+	p.modelURL = "https://api.deepseek.com/models"
+	p.accepts = deepSeekID.MatchString
 	p.allowance = quotaReader("https://api.deepseek.com/user/balance", "Bearer "+p.credential, nil, deepSeekQuota)
 	return p
 }

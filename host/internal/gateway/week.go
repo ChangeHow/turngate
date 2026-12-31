@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,17 +17,26 @@ type streamTiming struct {
 	Tokens, Micros int64
 }
 
-func timings(dir, day string) (map[string]streamTiming, error) {
+// A committed export is an absolute replacement. Until the legacy file and
+// its directory have been synced, it wins over either version of that file.
+func timings(tx *sql.Tx, dir, day string) (map[string]streamTiming, error) {
 	rows := map[string]streamTiming{}
-	err := readDetailFile(dir, day+".timing.json", &rows)
-	if os.IsNotExist(err) {
-		return rows, nil
+	err := sql.ErrNoRows
+	if tx != nil {
+		var raw []byte
+		err = tx.QueryRow("SELECT histogram FROM timing_export WHERE day=?", day).Scan(&raw)
+		if err == nil {
+			err = json.Unmarshal(raw, &rows)
+		}
 	}
-	if err != nil || rows == nil {
+	if errors.Is(err, sql.ErrNoRows) {
+		err = readDetailFile(dir, day+".timing.json", &rows)
+	}
+	if err != nil && !os.IsNotExist(err) || rows == nil {
 		return nil, errors.New("invalid timing data")
 	}
-	for _, r := range rows {
-		if len(r.Millis) == 0 || r.Tokens < 0 || r.Micros < 0 {
+	for vendor, r := range rows {
+		if !modelID.MatchString(vendor) || len(r.Millis) == 0 || r.Tokens < 0 || r.Micros < 0 {
 			return nil, errors.New("invalid timing totals")
 		}
 		for ms, n := range r.Millis {
@@ -33,29 +45,89 @@ func timings(dir, day string) (map[string]streamTiming, error) {
 			}
 		}
 	}
-	return rows, nil
+	if tx == nil {
+		return rows, nil
+	}
+	// Weekly reads include the current batch even before the timer fires.
+	pending, err := tx.Query("SELECT vendor,millis,samples,tokens,micros FROM pending_timing WHERE day=?", day)
+	if err != nil {
+		return nil, err
+	}
+	defer pending.Close()
+	for pending.Next() {
+		var vendor string
+		var ms, n, tokens, micros int64
+		if err := pending.Scan(&vendor, &ms, &n, &tokens, &micros); err != nil || !modelID.MatchString(vendor) {
+			return nil, errors.New("invalid pending timing")
+		}
+		r := rows[vendor]
+		if r.Millis == nil {
+			r.Millis = map[int64]int64{}
+		}
+		r.Millis[ms] += n
+		r.Tokens += tokens
+		r.Micros += micros
+		rows[vendor] = r
+	}
+	return rows, pending.Err()
 }
 
-func (l *ledger) recordTiming(day, vendor string, c counts, x *transfer, end time.Time) error {
-	dir, err := detailDir(l.path, false)
+func timingDates(tx *sql.Tx) ([]string, error) {
+	rows, err := tx.Query("SELECT day FROM pending_timing UNION SELECT day FROM timing_export")
 	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var days []string
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err != nil {
+			return nil, err
+		}
+		if _, err := time.Parse(time.DateOnly, day); err != nil {
+			return nil, errors.New("invalid timing date")
+		}
+		days = append(days, day)
+	}
+	return days, rows.Err()
+}
+
+// Commit the histogram and its export together. Retrying an interrupted
+// export only replaces a snapshot; it never adds the samples a second time.
+func commitTiming(ctx context.Context, db *sql.DB, dir string) error {
+	exports := make(map[string]json.RawMessage)
+	err := transaction(ctx, db, func(tx *sql.Tx) error {
+		days, err := timingDates(tx)
+		if err != nil {
+			return err
+		}
+		for _, day := range days {
+			r, err := timings(tx, dir, day)
+			if err != nil {
+				return err
+			}
+			data, err := json.Marshal(r)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec("INSERT OR REPLACE INTO timing_export VALUES (?,?)", day, data); err != nil {
+				return err
+			}
+			exports[day] = data
+		}
+		_, err = tx.Exec("DELETE FROM pending_timing; UPDATE progress SET timing=usage WHERE state=1")
+		return err
+	})
+	if err != nil || len(exports) == 0 {
 		return err
 	}
-	rows, err := timings(dir, day)
-	if err != nil {
-		return err
+	for day, data := range exports {
+		if err := saveJSON(filepath.Join(dir, day+".timing.json"), data); err != nil {
+			return err
+		}
 	}
-	r := rows[vendor]
-	if r.Millis == nil {
-		r.Millis = map[int64]int64{}
-	}
-	r.Millis[x.firstText.Milliseconds()]++
-	if us := (end.Sub(x.start) - x.firstText).Microseconds(); us > 0 && c.Measured > 0 && c.Output > 0 {
-		r.Tokens += c.Output
-		r.Micros += us
-	}
-	rows[vendor] = r
-	return saveJSON(filepath.Join(dir, day+".timing.json"), rows)
+	_, err = db.ExecContext(ctx, "DELETE FROM timing_export")
+	return err
 }
 
 func (r streamTiming) median() *float64 {
@@ -86,10 +158,44 @@ type performance struct {
 	TPS, TTFT *float64
 }
 
-func (l *ledger) week(now time.Time, delta bool) any {
-	l.Lock()
+func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
+	// Wait for the matching intake without holding up usage receipts or the
+	// timing exporter. A newer receipt may arrive while we wait.
+	var ready <-chan struct{}
+	for {
+		if ready != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ready:
+			}
+		}
+		l.timingMu.Lock()
+		l.Lock()
+		if ready == l.staged {
+			break
+		}
+		ready = l.staged
+		l.Unlock()
+		l.timingMu.Unlock()
+	}
+	defer l.timingMu.Unlock()
 	defer l.Unlock()
 	dir, dirErr := detailDir(l.path, false)
+	var tx *sql.Tx
+	var timingErr error
+	if dirErr == nil {
+		db, err := openActivity(dir, false)
+		if err == nil {
+			defer db.Close()
+			tx, timingErr = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if tx != nil {
+				defer tx.Rollback()
+			}
+		} else if !os.IsNotExist(err) {
+			timingErr = err
+		}
+	}
 	days := map[string]map[string]performance{}
 	for i := 0; i < 7; i++ {
 		day := now.AddDate(0, 0, -i).Format(time.DateOnly)
@@ -100,7 +206,9 @@ func (l *ledger) week(now time.Time, delta bool) any {
 		var rows []bucket
 		var left map[string]counts
 		if dirErr == nil && len(totals) > 0 {
-			times, _ = timings(dir, day)
+			if timingErr == nil {
+				times, _ = timings(tx, dir, day)
+			}
 			if loaded := l.details[day]; loaded != nil && loaded.loaded {
 				rows = loaded.rows
 				left, _ = remainder(rows, totals)

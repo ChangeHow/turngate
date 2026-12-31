@@ -541,6 +541,9 @@ func runFixture(t *testing.T, ctx context.Context, vendor string, zstdPosts *ato
 		t.Fatal(err)
 	}
 	g.client.Transport = localVendor{vendor}
+	if !server.IsWorker() {
+		g.RecoverAnalysis()
+	}
 	if err := server.Run(ctx, os.Getenv, fixtureGateway{g, zstdPosts}); err != nil {
 		t.Fatal(err)
 	}

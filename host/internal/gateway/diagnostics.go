@@ -42,6 +42,7 @@ func (t timing) appendTo(s *strings.Builder, name string) {
 // device has received, parsed or displayed the response.
 type transfer struct {
 	cacheReported, cacheKey, codexSession bool
+	skipped                               bool
 	start                                 time.Time
 	via, format, stage                    string
 	upload, headers, first, firstEvent    time.Duration

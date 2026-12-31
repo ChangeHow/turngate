@@ -227,10 +227,17 @@ func TestForwardLargeUsageStream(t *testing.T) {
 		"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
 	src := io.MultiReader(strings.NewReader(prefix), strings.NewReader(payload), strings.NewReader(suffix))
 	dst := &usageTestWriter{}
-	var c counts
-	if !new(transfer).forward(dst, src, true, &c, nil) || c != (counts{Measured: 1, Input: 3, Output: 1}) || dst.bytes != len(prefix)+len(payload)+len(suffix) {
+	g := benchGateway(t, "")
+	key := usageKey{Vendor: "gpt", Provider: "openai-api", Model: "gpt-test", Tier: "standard"}
+	o := observation{group: billing{usageKey: key}, stream: &transfer{}, tools: &responsesTools{}}
+	c := counts{Calls: 1}
+	if !o.stream.forward(dst, src, true, &c, o.Observe) || c != (counts{Calls: 1, Measured: 1, Input: 3, Output: 1}) || dst.bytes != len(prefix)+len(payload)+len(suffix) {
 		t.Fatalf("unexpected forward result: %+v, %d bytes", c, dst.bytes)
 	}
+	if g.stats.submit(o.Finish(time.Now(), c)) != "" || g.Wait(t.Context()) != nil {
+		t.Fatal("could not persist large-stream observations")
+	}
+	toolReport(t, g, UsageOptions{}, "Requests: 1; complete: 0; partial: 1;")
 }
 
 func TestForwardDeliveryFailurePreservesReportedUsage(t *testing.T) {
@@ -240,6 +247,20 @@ func TestForwardDeliveryFailurePreservesReportedUsage(t *testing.T) {
 		c != (counts{Failures: 1, Measured: 1, Input: 4, Output: 3}) {
 		t.Fatalf("unexpected usage after delivery failure: %+v", c)
 	}
+}
+
+// Exercise the same submission and shutdown boundary as the serving Host.
+func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfer) string {
+	x := &transfer{}
+	if len(stream) != 0 {
+		x = stream[0]
+	}
+	o := observation{group: billing{usageKey: key}, stream: x}
+	failure := l.submit(o.Finish(at, c))
+	if err := l.drain(context.Background()); err != nil && failure == "" {
+		return "activity drain failed"
+	}
+	return failure
 }
 
 func TestLedgerWriteRecovery(t *testing.T) {

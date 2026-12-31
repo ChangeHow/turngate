@@ -33,6 +33,7 @@ func managedCatalogHost(t *testing.T, service string, p accounts.Profile) *gatew
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { g.stats.drain(context.Background()) })
 	return g
 }
 
@@ -312,6 +313,7 @@ func TestManagedCatalogRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { g.stats.drain(context.Background()) })
 	var calls atomic.Int32
 	var fail atomic.Bool
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
@@ -414,15 +416,15 @@ func TestOpenAICatalogFiltersNonResponsesModels(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}
 	})}
-	if got := modelIDs(t.Context(), client, "gpt", p); !slices.Equal(got, []string{"gpt-4o-mini", "o3", "gpt-6.1-sol"}) {
+	if got := p.modelIDs(t.Context(), client); !slices.Equal(got, []string{"gpt-4o-mini", "o3", "gpt-6.1-sol"}) {
 		t.Fatalf("unexpected Responses models: %v", got)
 	}
 	data = `{"data":[]}`
-	if got := modelIDs(t.Context(), client, "gpt", p); got == nil || len(got) != 0 {
+	if got := p.modelIDs(t.Context(), client); got == nil || len(got) != 0 {
 		t.Fatal("empty catalog was treated as an outage")
 	}
 	data = `{"data":[]`
-	if got := modelIDs(t.Context(), client, "gpt", p); got != nil {
+	if got := p.modelIDs(t.Context(), client); got != nil {
 		t.Fatal("malformed catalog was treated as authoritative")
 	}
 }

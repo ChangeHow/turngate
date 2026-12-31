@@ -100,16 +100,11 @@ func TestNewPlanThroughPublicAPI(t *testing.T) {
 			t.Error("credential isolation")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"units\":27}\n\ndata: [DONE]\n\n")
+		io.WriteString(w, `data: {"units":27,"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
 	g := benchGateway(t, upstream.URL)
-	g.active.Load().models = catalog(func(name string) string {
-		if name == "EXTRA_MODELS" {
-			return "new-model"
-		}
-		return ""
-	}, map[string]providerFactory{
+	g.active.Load().configured = fixtureCatalog(t, map[string]string{"EXTRA_MODELS": "new-model"}, map[string]providerFactory{
 		"extra": func(func(string) string) plan {
 			return plan{protocol: "/chat/completions", endpoint: upstream.URL, credential: "fixture-secret", observe: func(data []byte, event string, c *counts) responseState {
 				var result struct{ Units int64 }
@@ -149,6 +144,10 @@ func TestNewPlanThroughPublicAPI(t *testing.T) {
 	if calls.Load() != 1 || usage.Days[usage.Today]["extra"] != (counts{Calls: 1, Measured: 1, Input: 27, Bytes: int64(len(body))}) {
 		t.Fatal("unexpected ledger or upstream calls")
 	}
+	if err := g.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	toolReport(t, g, UsageOptions{Model: "new-model"}, "Requests: 1; complete: 1;", "read 1 0")
 }
 
 type fixtureHTTP func(*http.Request) *http.Response
@@ -201,7 +200,7 @@ func TestCodexSessionHeaders(t *testing.T) {
 func TestPlanQuotaIsolation(t *testing.T) {
 	env := map[string]string{"GPT_MODELS": "one,two", "GLM_MODELS": "three", "DEEPSEEK_MODELS": "four", "CODEX_ACCESS_TOKEN": "a", "CODEX_ACCOUNT_ID": "account", "GLM_API_KEY": "b", "DEEPSEEK_API_KEY": "c"}
 	g := benchGateway(t, "")
-	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().configured = fixtureCatalog(t, env, providers)
 	var calls atomic.Int32
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		calls.Add(1)
@@ -269,6 +268,7 @@ func TestLegacyQuotaAndModelAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { g.stats.drain(context.Background()) })
 	var calls atomic.Int32
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		calls.Add(1)
@@ -314,7 +314,7 @@ func TestResponsesStreamWithoutContentType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := benchGateway(t, "")
 			env := map[string]string{"GPT_MODELS": "one", "OPENAI_API_KEY": "test"}
-			g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+			g.active.Load().configured = fixtureCatalog(t, env, providers)
 			g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tc.contentType}},
 					Body: io.NopCloser(strings.NewReader(tc.payload))}
@@ -333,7 +333,7 @@ func TestResponsesStreamWithoutContentType(t *testing.T) {
 func TestCodexFailureAccounting(t *testing.T) {
 	g := benchGateway(t, "")
 	env := map[string]string{"GPT_MODELS": "one", "CODEX_ACCESS_TOKEN": "test", "OPENAI_API_KEY": "unused"}
-	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().configured = fixtureCatalog(t, env, providers)
 	const failed = "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		var obj map[string]any
@@ -351,7 +351,7 @@ func TestCodexFailureAccounting(t *testing.T) {
 func TestResponsesAPIRequestsAreStateless(t *testing.T) {
 	env := map[string]string{"GPT_MODELS": "one", "OPENAI_API_KEY": "fixture-api"}
 	g := benchGateway(t, "")
-	g.active.Load().models = catalog(func(k string) string { return env[k] }, providers)
+	g.active.Load().configured = fixtureCatalog(t, env, providers)
 	calls := 0
 	g.client.Transport = fixtureHTTP(func(r *http.Request) *http.Response {
 		calls++

@@ -75,28 +75,32 @@ func detailDir(path string, create bool) (string, error) {
 	return dir, nil
 }
 
-// List detail dates before reading the totals. A live writer always commits
+// List private history before reading the totals. A live writer always commits
 // the totals first, so every date already visible must have a ledger entry.
-func detailDates(path string) ([]string, error) {
+func detailHistory(path string) ([]string, bool, error) {
 	dir, err := detailDir(path, false)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var dates []string
+	var activity bool
 	for _, file := range files {
+		if file.Name() == activityFile {
+			activity = true
+		}
 		day, ok := strings.CutSuffix(file.Name(), ".json")
 		if _, err := time.Parse(time.DateOnly, day); ok && err == nil {
 			dates = append(dates, day)
 		}
 	}
-	return dates, nil
+	return dates, activity, nil
 }
 
 func readDetailFile(dir, name string, dst any) error {

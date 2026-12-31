@@ -51,7 +51,7 @@ func command(i installation) *cobra.Command {
 	var report gateway.UsageOptions
 	usage := &cobra.Command{
 		Use: "usage", Short: "查看厂商、订阅、模型和速度档位的用量", Args: cobra.NoArgs,
-		Example: "  turngate usage --by provider\n  turngate usage --plan prolite --quota-week --by model\n  turngate usage --provider codex --model gpt-6.1-terra --last 30m",
+		Example: "  turngate usage --by provider\n  turngate usage --by tool\n  turngate usage --plan prolite --quota-week --by model\n  turngate usage --provider codex --model gpt-6.1-terra --last 30m",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			path := cmp.Or(os.Getenv("USAGE_FILE"), filepath.Join(i.dir, "usage.json"))
 			if cmd.Flags().Changed("last") && report.Last <= 0 {
@@ -60,7 +60,7 @@ func command(i installation) *cobra.Command {
 			return report.Print(path, cmd.OutOrStdout())
 		},
 	}
-	usage.Flags().StringVar(&report.By, "by", "", "按 provider、model 或 tier 汇总")
+	usage.Flags().StringVar(&report.By, "by", "", "按 provider、model、tier 汇总用量，或用 tool 查看模型发起的工具调用")
 	usage.Flags().StringVar(&report.Provider, "provider", "", "筛选 codex、openai-api、glm-coding、glm-api、deepseek，或厂商 gpt、glm")
 	usage.Flags().StringVar(&report.Plan, "plan", "", "按 Codex 套餐标识筛选：prolite（Pro 100）、pro（Pro 200）、promax（Pro 500）、unknown 等")
 	usage.Flags().StringVar(&report.Model, "model", "", "筛选基础模型 ID")

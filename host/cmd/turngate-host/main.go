@@ -41,6 +41,9 @@ func main() {
 	if err != nil {
 		diagnostics.Log.Fatal(err)
 	}
+	if !server.IsWorker() {
+		h.RecoverAnalysis()
+	}
 	err = server.Run(ctx, os.Getenv, h)
 	if err != nil {
 		diagnostics.Log.Fatal(err)
