@@ -47,6 +47,8 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | `GET /v1/usage` | `today`、`unsaved` 和 `days[YYYY-MM-DD][vendor]`。Host 本地日期，每次调用最多记一次。`Calls`、`Failures`、`Interrupted`、`Measured`、`Input`、`Output`、`Cached` 和解压后请求 `Bytes` 均为整数。中断包含在失败内，缓存包含在输入内。可选响应头 `Turngate-Usage-Delta: today` 表示支持 `GET /v1/usage/today`，只返回当天的完整分组，跨日重新读取全量。 |
 | `GET /v1/week`、`GET /v1/week/today` | 同一账本的最近七个本地自然日或仅今天，按日期和厂商返回上述字段及 `QPM`（完成分钟的调用峰值）、`TTFT`（成功流从 Host 接收到首段非空正文的毫秒中位数）、`TPS`（已计量成功流输出 Token 合计除以首段正文至完成的总秒数）。缺少指标返回 `null`，没有调用的日期为空对象。跨日重新获取七天。 |
 
+七日及当天响应可带顶层 `modelCache: true`。支持时厂商行可带 `modelCache: {models, unattributedInputTokens}`；`models[模型 ID]` 含 `inputTokens`、`cachedTokens`，按基础模型合计各速度档位。`models: null` 表示没有可归到模型的记录；厂商行缺少 `modelCache` 表示明细不可用。`unattributedInputTokens` 保留旧账本中未能归到模型的输入量。客户端用缓存读取 Token 除以输入 Token，零输入不计算命中率。旧客户端可忽略这些字段。
+
 ### 账本读取
 
 远端 Connector 仅在读取完整 `GET /v1/usage` 且调用方明确接受 gzip 时，向 Host 发送 `Accept-Encoding: gzip`。Host 验证设备后，可对至少 4,096 字节的账本返回 `Content-Encoding: gzip`，并用 `Vary: Accept-Encoding` 标明协商方式。未协商、旧版和同机入口均可返回原文。模型响应、错误正文、额度和当日增量不参与压缩。

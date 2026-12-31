@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.17` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.18` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.17
+https://github.com/ChangeHow/turngate.git#v0.2.18
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -50,6 +50,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 - `turngate_get_today_usage` 只查询 Host 当日汇总和未落盘标记，不等待厂商额度。支持当日接口的 Host 不需要传输历史账本；旧 Host 在当日接口返回 404 时才回退。`today: null` 表示暂时无法读取。
 - `turngate_get_usage` 保留合并查询，适合同时需要当日汇总和各厂商额度时。`quotaPending: true` 表示先返回当日汇总，额度还在查询。
 - `turngate_get_weekly_usage` 返回最近七个 Host 自然日的用量，按厂商列出已计量 Token 和四项指标：缓存命中率（%）、输出速度（Token/秒）、每分钟完成调用峰值、首段正文等待时间中位数（毫秒）。
+  传 `{breakdown: "models"}` 查看按日和基础模型分页的缓存命中率（Fast 等档位合并），同时返回输入和缓存读取 Token。`cacheHitPercent: null` 表示没有输入可计算；`coverageGaps` 标出无法归到模型的输入量，`items: null` 表示 Host 尚不支持或读取失败。
 - `turngate_get_quotas` 单独查询厂商额度，包含已用百分比、重置时间（Unix 毫秒）、余额及各厂商状态。有近期快照时返回 `ageMs`，否则默认最多等 1.5 秒；`pending: true` 表示查询仍在进行，可稍后再读。传 `{fresh: true}` 可等待实时结果。`available: false` 表示 Host 额度快照未读到。
 - `turngate_get_daily_activity` 返回侧栏同款调用日历（最多 53 周）及当日汇总。`known: false` 表示该日缺数据，不能当作零调用。
 - `turngate_get_activity` 返回所有设备近七天的 Agent 活动。默认返回按日的采集覆盖；传 `breakdown: "tools"`、`"models"` 或 `"skills"` 可分页查询对应的分类计数。
@@ -151,7 +152,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.17 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.18 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

@@ -520,12 +520,18 @@ test('plugin discovery, native streams, partial quota and shared persisted accou
   assert.equal(week.days.length, 7);
   assert.equal(week.days.at(-1).vendors.deepseek.tokens, 24690 + 558);
   assert.ok(week.days.at(-1).vendors.deepseek.metrics[2] >= 1);
+  const modelsByCache = await reader.weeklyModelCache();
+  assert.deepEqual(modelsByCache.rows.find(row => row.vendor === 'deepseek'), {
+    date: week.days.at(-1).date, vendor: 'deepseek', model: 'fixture-deepseek',
+    inputTokens: 24690, cachedTokens: 18000, cacheHitPercent: 100 * 18000 / 24690,
+  });
+  assert.deepEqual(modelsByCache.coverageGaps, []);
   assert.deepEqual(await reader.week(), week);
   assert.deepEqual(await reader.activity(), await reader.activity());
   const [daily, projected] = await Promise.all([reader.today(), reader.vendors()]);
   assert.equal(daily.today.Calls, 4);
   assert.deepEqual(projected.deepseek, deepseek);
-  assert.deepEqual(reads, ['/week', '/week/today', '/usage', '/usage/today', '/usage/today', '/quota']);
+  assert.deepEqual(reads, ['/week', '/week/today', '/week/today', '/usage', '/usage/today', '/usage/today', '/quota']);
   assert.equal((await get(c.baseURL, '/week', 'invalid')).status, 401);
   const { days, unsaved } = await usage(c);
   assert.equal(unsaved, false);

@@ -55,3 +55,30 @@ func TestFirstTextIgnoresNonTextDeltas(t *testing.T) {
 		}
 	}
 }
+
+func TestWeeklyModelCacheCombinesTiersAndKeepsUnattributedInput(t *testing.T) {
+	at := time.Date(2026, 12, 30, 14, 0, 0, 0, time.Local)
+	day := at.Format(time.DateOnly)
+	l := &ledger{
+		path: filepath.Join(t.TempDir(), "usage.json"),
+		days: map[string]map[string]counts{
+			day: {"gpt": {Calls: 3, Measured: 3, Input: 150, Cached: 30}},
+		},
+		details: map[string]*detailDay{
+			day: {loaded: true, rows: []bucket{
+				{Minute: at, usageKey: usageKey{Vendor: "gpt", Model: "gpt-test", Tier: "standard"}, counts: counts{Calls: 1, Measured: 1, Input: 30, Cached: 20}},
+				{Minute: at, usageKey: usageKey{Vendor: "gpt", Model: "gpt-test", Tier: "fast"}, counts: counts{Calls: 1, Measured: 1, Input: 70, Cached: 10}},
+			}},
+		},
+	}
+	if _, err := detailDir(l.path, true); err != nil {
+		t.Fatal(err)
+	}
+	report := l.week(t.Context(), at, true).(map[string]any)
+	days := report["days"].(map[string]map[string]performance)
+	got := days[day]["gpt"].ModelCache
+	if got == nil || got.UnattributedInput != 50 || len(got.Models) != 1 ||
+		got.Models["gpt-test"] != (modelCacheTokens{Input: 100, Cached: 30}) {
+		t.Fatalf("model cache: %+v", got)
+	}
+}

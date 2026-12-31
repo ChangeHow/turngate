@@ -1316,6 +1316,21 @@ test('unpinned Code Mode tools refresh the picker and retain partial usage witho
   assert.equal(weekly.items[0].date, usage.today);
   assert.equal(weekly.page.total, 7);
   assert.deepEqual(weekly.items[0].vendors.gpt, { tokens: 120, metrics: [30, 42, 2, 300] });
+  source['/week/today'] = { today: usage.today, days: { [usage.today]: source['/week'].days[usage.today] } };
+  assert.equal((await invoke('turngate_get_weekly_usage', { breakdown: 'models' })).items, null);
+  source['/week'].modelCache = source['/week/today'].modelCache = true;
+  source['/week'].days[usage.today].gpt.modelCache = {
+    models: { 'gpt-test': { inputTokens: 80, cachedTokens: 30 }, 'zero-cache': { inputTokens: 10, cachedTokens: 0 } },
+    unattributedInputTokens: 10,
+  };
+  const modelCache = await invoke('turngate_get_weekly_usage', { breakdown: 'models', limit: 1 });
+  assert.deepEqual(modelCache.items, [{
+    date: usage.today, vendor: 'gpt', model: 'gpt-test', inputTokens: 80, cachedTokens: 30, cacheHitPercent: 37.5,
+  }]);
+  assert.deepEqual(modelCache.coverageGaps, [{ date: usage.today, vendor: 'gpt', unattributedInputTokens: 10 }]);
+  const nextModel = await invoke('turngate_get_weekly_usage', { breakdown: 'models', offset: modelCache.page.nextOffset });
+  assert.equal(nextModel.items[0].cacheHitPercent, 0);
+  assert.equal(nextModel.page.nextOffset, null);
 
   source['/tools'] = { unsaved: true, tools: dates.map(date => ({
     date, requests: 2, complete: 1, partial: 0, unavailable: 0, unsupported: 0, pending: 0, untracked: 1,

@@ -263,11 +263,15 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
         + 'Null today means unavailable.', () => usage.todayOnly());
       add('turngate_get_weekly_usage', 'Read seven days of Turngate Host usage by date and vendor: measured tokens and metrics '
         + 'in order [cache hit %, output tokens/sec, peak completions/min, median first-text latency in ms]. Pages are newest first; '
-        + 'use page.nextOffset. Null items means unavailable.',
+        + 'use page.nextOffset. Use breakdown: "models" for daily cache hit percentages by model. Null items means unavailable.',
         async input => {
+          if (input?.breakdown === 'models') {
+            const { rows, coverageGaps, unsaved } = await usage.weeklyModelCache();
+            return { ...paginate(rows, input), coverageGaps, unsaved };
+          }
           const { days, unsaved } = await usage.week();
           return { ...paginate(days?.toReversed() ?? null, input), unsaved };
-        }, pageProperties);
+        }, { ...pageProperties, breakdown: { type: 'string', enum: ['vendors', 'models'], default: 'vendors' } });
       add('turngate_get_quotas', 'Read Turngate vendor quotas without loading usage: used percentages, reset times (Unix ms), '
         + 'balances and per-vendor availability. By default, reuse a recent snapshot or wait up to 1.5 seconds; pending means '
         + 'the shared quota read is still running. Pass fresh: true only when a live result is worth waiting for.',

@@ -154,8 +154,19 @@ func (r streamTiming) median() *float64 {
 
 type performance struct {
 	counts
-	QPM       *int64
-	TPS, TTFT *float64
+	QPM        *int64
+	TPS, TTFT  *float64
+	ModelCache *modelCacheDay `json:"modelCache,omitempty"`
+}
+
+type modelCacheTokens struct {
+	Input  int64 `json:"inputTokens"`
+	Cached int64 `json:"cachedTokens"`
+}
+
+type modelCacheDay struct {
+	Models            map[string]modelCacheTokens `json:"models"`
+	UnattributedInput int64                       `json:"unattributedInputTokens"`
 }
 
 func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
@@ -205,7 +216,9 @@ func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
 		var times map[string]streamTiming
 		var rows []bucket
 		var left map[string]counts
-		if dirErr == nil && len(totals) > 0 {
+		if os.IsNotExist(dirErr) {
+			left = totals
+		} else if dirErr == nil && len(totals) > 0 {
 			if timingErr == nil {
 				times, _ = timings(tx, dir, day)
 			}
@@ -216,9 +229,24 @@ func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
 				rows, left, _ = readDay(dir, day, totals)
 			}
 		}
+		modelCache := map[string]map[string]modelCacheTokens{}
+		if left != nil {
+			for _, b := range rows {
+				if modelCache[b.Vendor] == nil {
+					modelCache[b.Vendor] = map[string]modelCacheTokens{}
+				}
+				tokens := modelCache[b.Vendor][b.Model]
+				tokens.Input += b.Input
+				tokens.Cached += b.Cached
+				modelCache[b.Vendor][b.Model] = tokens
+			}
+		}
 		for vendor, c := range totals {
 			t := times[vendor]
 			p := performance{counts: c, TTFT: t.median()}
+			if left != nil {
+				p.ModelCache = &modelCacheDay{Models: modelCache[vendor], UnattributedInput: left[vendor].Input}
+			}
 			if t.Micros > 0 {
 				v := float64(t.Tokens) * 1e6 / float64(t.Micros)
 				p.TPS = &v
@@ -241,5 +269,5 @@ func (l *ledger) week(ctx context.Context, now time.Time, delta bool) any {
 			break
 		}
 	}
-	return map[string]any{"today": now.Format(time.DateOnly), "days": days, "unsaved": l.unsaved}
+	return map[string]any{"today": now.Format(time.DateOnly), "days": days, "unsaved": l.unsaved, "modelCache": true}
 }

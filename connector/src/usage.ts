@@ -251,6 +251,36 @@ function week(data?: UnknownObject): Week {
   return { days, unsaved: data?.unsaved === true };
 }
 
+function weeklyModelCache(data?: UnknownObject) {
+  const report = ledger(data);
+  const unsaved = data?.unsaved === true;
+  if (!report || data?.modelCache !== true) return { rows: null, coverageGaps: [], unsaved };
+  const rows = [];
+  const coverageGaps = [];
+  for (const [date, value] of Object.entries(report.days).sort(([a], [b]) => b.localeCompare(a))) {
+    const day = object(value);
+    for (const vendor of vendors) {
+      if (!day || !Object.hasOwn(day, vendor)) continue;
+      const cache = object(object(day[vendor])?.modelCache);
+      const models = object(cache?.models);
+      const gap = cache?.unattributedInputTokens;
+      if (!count(gap)) {
+        coverageGaps.push({ date, vendor, unattributedInputTokens: null });
+        continue;
+      }
+      if (gap > 0) coverageGaps.push({ date, vendor, unattributedInputTokens: gap });
+      for (const [model, value] of Object.entries(models ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+        const inputTokens = object(value)?.inputTokens;
+        const cachedTokens = object(value)?.cachedTokens;
+        if (!/^[\w./:-]{1,128}$/.test(model) || !count(inputTokens) || !count(cachedTokens) || cachedTokens > inputTokens) continue;
+        rows.push({ date, vendor, model, inputTokens, cachedTokens,
+          cacheHitPercent: inputTokens ? 100 * cachedTokens / inputTokens : null });
+      }
+    }
+  }
+  return { rows, coverageGaps, unsaved };
+}
+
 // OpenCode loads a separate module graph per workspace in the same runtime.
 // Only share invalidations across those copies, never credentials or data.
 const registry = Symbol.for('cc.changehow.turngate.usage.v1');
@@ -263,13 +293,17 @@ export function usageReader(
 ) {
   const pending = new Map<string, Promise<ResponseData>>();
   const history = new Map<string, NonNullable<ReturnType<typeof ledger>>>();
+  let modelCacheSupported: boolean | undefined;
   let revision = 0;
   function discard(rejected: boolean) {
     revision++;
     // A read started before a model finished may not include its usage.
     // Existing callers can finish, but new ones need a fresh snapshot.
     pending.clear();
-    if (rejected) history.clear();
+    if (rejected) {
+      history.clear();
+      modelCacheSupported = undefined;
+    }
   }
   if (scope && !signal.aborted) {
     const reader = { scope, discard };
@@ -334,9 +368,10 @@ export function usageReader(
     let data = response.data;
     if (cached) {
       const delta = ledger(data);
-      if (delta?.today === cached.today && object(delta.days[cached.today])) {
+      const changed = path === '/week' && delta && (data?.modelCache === true) !== modelCacheSupported;
+      if (!changed && delta?.today === cached.today && object(delta.days[cached.today])) {
         data = { ...data, days: { ...cached.days, [cached.today]: delta.days[cached.today] } };
-      } else if (response.status === 404 || (delta && delta.today !== cached.today)) {
+      } else if (changed || response.status === 404 || (delta && delta.today !== cached.today)) {
         if (start !== revision) return {};
         history.delete(path);
         response = await read(path);
@@ -346,7 +381,10 @@ export function usageReader(
       }
     }
     const full = ledger(data);
-    if (start === revision && full && (path === '/week' || response.incremental || history.has(path))) history.set(path, full);
+    if (start === revision && full && (path === '/week' || response.incremental || history.has(path))) {
+      history.set(path, full);
+      if (path === '/week') modelCacheSupported = data?.modelCache === true;
+    }
     return data ? { data } : response;
   }
   const usage = recent(() => snapshot('/usage'), data => data.unsaved !== true && !!today(data).today);
@@ -354,6 +392,7 @@ export function usageReader(
   return {
     invalidate,
     async week() { return week((await snapshot('/week')).data); },
+    async weeklyModelCache() { return weeklyModelCache((await snapshot('/week')).data); },
     async tools() { return toolReport((await read('/tools')).data); },
     async activity(reuse = false) {
       const { data, ageMs } = await usage(reuse);
