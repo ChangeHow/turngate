@@ -2,10 +2,10 @@
 
 Turngate 为 OpenChamber 托管的 OpenCode V2 注册原生模型。侧栏展示调用历史、厂商额度和模型偏好，右上角可以导出运行日志。原生 Usage 只显示额度和余额。设备只需要一个扩展包。
 
-在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.15` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
+在 OpenChamber ≥ 2.10.3 的 **Settings → Extensions** 中选择 Git 安装。要跟随最新版本，将 `#v0.2.16` 换成 `#latest`。也可[从本地文件夹安装构建产物](#运行要求与验证)。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.15
+https://github.com/ChangeHow/turngate.git#v0.2.16
 ```
 
 保留 URL 末尾的 tag，默认分支是源码。安装包已包含 macOS 和 Linux 的 ARM64、x86-64 压缩程序，按运行 OpenCode 的平台和架构自动选择。运行时无需安装 Go、npm 依赖或源码。固定版本不会自动跟随其他 tag。
@@ -68,8 +68,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 - **每日调用**：按 Host 日期展示。窄屏点选最近 21 天的格子查看当天调用和 Token，宽屏显示近 53 周。记录开始前的日期显示「暂无数据」；有记录后没有调用的日期显示 0 次。当天有调用但全部缺少用量时显示「Token 未计量」。
 - **七日用量**：点柱选日，在图下切换厂商，查看缓存命中率、输出速度、每分钟完成调用峰值和首段正文等待时间中位数。仅统计已计量的 Token。旧 Host 缺少七日接口时显示不可用；没有采集到的性能指标显示「—」。
-- **工具调用**：显示 Host 上全部设备近七天的工具发起次数、模型分布和多次发起的请求数。点日期查看当天，再点返回七天。排行只计完整采集的请求，展开采集详情可查看历史缺口。`execute` 仅计外层，工具执行结果未知。旧 Host 不支持该接口时显示暂不可用。
-- **Agent 活动**：展示当前 OpenChamber 实例最近七天成功加载的 Skills，点名称查看覆盖的会话数。同一实例的所有工作区和会话共享统计，重启其 OpenCode 进程会清空；上周记录不完整时不显示环比。
+- **Agent 活动**：两张堆叠图展示同一 Host 所有设备近七天的工具调用和 Skill 分布。点任一日期同步查看当天，再点返回七天。点图例高亮对应类别。只统计完整采集的模型发起次数，包含 Skill，`execute` 仅计外层。未识别名称的 Skill 归入「未分类」。Host 重启后，同一 Skill 再次调用时可恢复其已有分类计数。
 - **厂商额度**：按厂商分卡，窗口多时使用宽卡。GPT 只返回周额度时只显示「每周剩余」。额度耗尽显示 `0%`，查询失败和不支持查询各有提示。侧栏和原生 Usage 均隐藏 GLM MCP。DeepSeek 显示厂商返回的账户余额和币种。
 - **今日统计**：显示调用次数、已计量的 Token 总数及输入输出、缓存读取和已计量调用。缓存命中率按所有设备已记录的缓存读取 Token 除以已计量输入 Token 计算，缓存已包含在输入中。厂商可能省略缓存字段，比例可能偏低；没有输入或没有记录到命中时显示「—」。未计量调用不会补算，Host 有未落盘计数时显示提示。
 - **可用模型**：点击厂商标题可折叠或展开该组。重新打开侧栏或全屏页面时，各组保留上次的状态。支持设备存储的 OpenChamber 会在本机记住状态，旧版按实例保存。折叠不影响模型在选择器中的可见性。
@@ -80,7 +79,7 @@ OpenChamber 启动时先显示同一网关和设备密钥上次获取的模型�
 
 点击右上角「导出日志」，按按钮旁显示的路径取回 `Turngate-*.log`。文件写入**运行 OpenChamber 服务的主机**的 `~/Downloads/`，权限 `0600`。远程打开 Web 时也保存在该主机上。导出的文件由用户保管，不会自动上传或随运行日志过期。
 
-扩展在本机数据目录的 `runtime.sqlite` 中按分钟汇总，跨工作区和重启保留最近 72 小时。时间为 UTC，表示本组最后一次观测。排查时可按 `instance` 和时间查找：
+扩展由后台线程分批写入本机数据目录的 `runtime.sqlite`，按分钟汇总，跨工作区和重启保留最近 72 小时。模型请求不等待写盘。队列已满、数据库忙或进程异常退出时可能缺少记录；后续写入恢复时，`operation=storage result=dropped` 表示已知的丢弃数量。时间为 UTC，表示本组最后一次观测。排查时可按 `instance` 和时间查找：
 
 - `inventory`：按选择器条目统计可见数、总数和模型列表，包含 Fast 和 Ultrafast。`~` 表示本机隐藏，未识别的自定义 ID 显示为 `custom`。
 - `refresh`、`hide`、`edit`、`quotas` 等：操作结果、次数及平均和最大耗时。即使 `http=200`，`result=fallback` 也表示沿用已有数据，`partial` 表示只拿到部分厂商额度，`unavailable` 表示数据不可用。`operation=storage result=dropped` 表示有记录未能写入。
@@ -145,7 +144,7 @@ npm --prefix connector test
 ```sh
 OPENCHAMBER_SDK_ROOT=/path/to/openchamber/packages/sdk npm --prefix connector test
 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
-TURNGATE_CONNECTOR_TAG=v0.2.15 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
+TURNGATE_CONNECTOR_TAG=v0.2.16 OPENCHAMBER_WEB_ROOT=/path/to/openchamber/packages/web make check-web
 ```
 
 最后一条命令会在隔离实例中从 GitHub 安装该 tag，检查安装来源、版本和真实 zstd 请求。模型上游仍为本机合成服务。

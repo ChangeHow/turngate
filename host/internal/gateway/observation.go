@@ -25,6 +25,7 @@ type observeUsage func(data []byte, event string, c *counts) responseState
 type responseFrame struct {
 	Type, Status string
 	Delta        json.RawMessage
+	Arguments    argumentFragment
 	Error        *struct{}
 	Usage        json.RawMessage
 	Plan         json.RawMessage `json:"plan_type"`

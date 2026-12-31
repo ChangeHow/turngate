@@ -37,7 +37,7 @@ func TestNativeToolsAcrossDevicesAndHistory(t *testing.T) {
 	}, providers)
 	chat := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"re","arguments":"private-args"}},{"index":1,"function":{"name":"functions.execute","arguments":"tools.shell()"}}]}}]}
 
-data: {"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"name":"skill"}}]},"finish_reason":"tool_calls"},{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"private-code"}},{"index":0,"function":{"name":"ad"}}]}}]}
+data: {"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"name":"skill","arguments":"{\"id\":\"private-demo\"}"}}]},"finish_reason":"tool_calls"},{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"private-code"}},{"index":0,"function":{"name":"ad"}}]}}]}
 
 data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
 
@@ -89,6 +89,11 @@ data: {"type":"response.completed","response":{"output":[{"type":"function_call"
 		"Requests: 1; complete: 1;", "other 1 0 read 1 0")
 	toolReport(t, g, UsageOptions{Provider: "glm-coding"}, "Requests: 2; complete: 2;", "execute 1 0 read 1 0 skill 1 0")
 	toolReport(t, g, UsageOptions{Tier: "ultrafast"}, "Requests: 0;", "with tools: unavailable")
+	var week toolWeek
+	if err := json.Unmarshal(callGateway(g, "/v1/tools", "second-device", "").Body.Bytes(), &week); err != nil ||
+		len(week.Tools) != 7 || week.Tools[6].Skills["private-demo"] != 1 {
+		t.Fatalf("expected first device's skill count on second device: %v", err)
+	}
 	if err := filepath.WalkDir(filepath.Dir(g.stats.path), func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -32,8 +31,8 @@ type codexSnapshot struct {
 // for display only: it cannot identify the login after restart or hot reload.
 func (g *gateway) rememberCodex(current *routing, observed time.Time, windows []window) {
 	q := &codexSnapshot{observed, windows[0].plan, windows}
-	g.stats.Lock()
-	defer g.stats.Unlock()
+	g.quotaMu.Lock()
+	defer g.quotaMu.Unlock()
 	if g.active.Load() != current {
 		return
 	}
@@ -41,9 +40,8 @@ func (g *gateway) rememberCodex(current *routing, observed time.Time, windows []
 		return
 	}
 	current.quota.Store(q)
-	dir, err := detailDir(g.stats.path, true)
-	if err != nil || saveJSON(filepath.Join(dir, "codex.json"), q) != nil {
-		g.events.add("quota_snapshot_failed", "gpt", 0, 0)
+	if g.stats.enqueue(submission{quota: q}) == nil {
+		g.events.add("quota_snapshot_dropped", "gpt", 0, 0)
 	}
 }
 

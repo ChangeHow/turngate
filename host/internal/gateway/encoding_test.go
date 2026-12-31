@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -149,6 +150,7 @@ func TestRequestEncodings(t *testing.T) {
 			req.Header.Set("Content-Encoding", tc.encoding)
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, req)
+			g.stats.catchUp(t.Context())
 			if w.Code != tc.want {
 				t.Fatalf("status %d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}
@@ -164,6 +166,22 @@ func TestRequestEncodings(t *testing.T) {
 			}
 		})
 	}
+	t.Run("upload interrupted after complete zstd frame", func(t *testing.T) {
+		before := calls.Load()
+		usage := g.stats.days[today()]["deepseek"]
+		reader := io.MultiReader(bytes.NewReader(compressed), iotest.ErrReader(io.ErrUnexpectedEOF))
+		req := httptest.NewRequest("POST", "/v1/chat/completions", reader)
+		req.Header.Set("Authorization", "Bearer "+benchKey)
+		req.Header.Set("Content-Encoding", "zstd")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != 400 || calls.Load() != before || g.stats.days[today()]["deepseek"] != usage {
+			t.Fatalf("status %d, dispatched %d, usage changed %t", w.Code, calls.Load()-before, g.stats.days[today()]["deepseek"] != usage)
+		}
+		if !strings.Contains(diagnosticText(g), "event=upload_interrupted") {
+			t.Fatal("missing upload interruption")
+		}
+	})
 }
 
 func TestZstdDecodedLimit(t *testing.T) {

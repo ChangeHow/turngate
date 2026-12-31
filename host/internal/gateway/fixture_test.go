@@ -425,6 +425,25 @@ func TestFixtureHost(t *testing.T) {
 				}
 			}
 		}
+		if bytes.Contains(head, []byte(`"_fixture":"skill"`)) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if r.URL.Path == "/backend-api/codex/responses" {
+				io.WriteString(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"skill","arguments":"{\"id\":\"fixture-demo\"}"}}
+
+data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"skill","arguments":"{\"id\":\"fixture-demo\"}"}],"usage":{"input_tokens":5,"output_tokens":3}}}
+
+`)
+			} else {
+				io.WriteString(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"functions.skill","arguments":"{\"name\":\"fixture-"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"demo\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":4}}
+
+data: [DONE]
+
+`)
+			}
+			return
+		}
 		native := readNext.Swap(false)
 		if native || bytes.Contains(head, []byte(`"_fixture":"tool"`)) {
 			rest, err := io.ReadAll(r.Body)

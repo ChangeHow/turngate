@@ -84,6 +84,7 @@ async function update(path: '/status' | '/refresh' | '/edit', body: UnknownObjec
       followRecovery();
     }
   } finally {
+    $('model-loading').hidden = true;
     modelSection.inert = false;
     modelSection.setAttribute('aria-busy', 'false');
   }

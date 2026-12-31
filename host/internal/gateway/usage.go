@@ -19,13 +19,14 @@ const maxObservedBody = 32 << 20
 type counts struct{ Calls, Failures, Interrupted, Measured, Input, Output, Cached, Bytes int64 }
 type ledger struct {
 	sync.Mutex
-	path     string
-	days     map[string]map[string]counts
-	details  map[string]*detailDay
-	unsaved  bool
-	writer   ledgerWriter
-	timingMu sync.Mutex
-	staged   <-chan struct{} // only weekly timing reads need the current intake
+	path        string
+	days        map[string]map[string]counts
+	details     map[string]*detailDay
+	unsaved     bool
+	writer      ledgerWriter
+	timingMu    sync.Mutex
+	skillLabels map[[32]byte]string
+	staged      <-chan struct{} // only weekly timing reads need the current intake
 }
 
 // The Host and CLI surface these errors directly. Keep paths and file

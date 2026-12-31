@@ -148,12 +148,16 @@ footer { margin-top: 12px; font-size: 13px }
 .tabs.vendors button[aria-selected=true] { color: var(--oc-fg) }
 :root { --chart-lightness: 55% }
 [data-oc-theme="dark"] { --chart-lightness: 43% }
-:is(#week,#skills,#tools) { font-size: 13px; font-variant-numeric: tabular-nums }
-:is(#week,#skills,#tools) i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px }
-#tools .item { padding: 9px 0 }
-#tools .item small { flex: none }
-#tools .label { overflow-wrap: anywhere }
-#tools summary { cursor: pointer; padding: 10px 0 }
+:is(#week,#tools) { padding-top: 20px; font-size: 13px; font-variant-numeric: tabular-nums }
+:is(#week,#tools) i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px }
+#tools section + section { margin-top: 18px; padding-top: 20px; border-top: 1px solid var(--oc-border) }
+#tools .plot { height: 104px }
+#tools .legend { display: flex; flex-wrap: wrap; gap: 0 14px }
+#tools .bulk-action { display: flex; align-items: center; gap: 5px; min-height: 32px; font-size: 12px }
+#tools .bulk-action[aria-pressed=true] { color: var(--oc-primary); font-weight: 600 }
+#tools .skill-list button { width: 100%; display: grid; grid-template-columns: 42% 1fr 4em; text-align: left; overflow-wrap: anywhere }
+#tools .skill-list small { text-align: right }
+#tools .track, #tools .track span { display: block; height: 6px; background: var(--oc-subtle); border-radius: 4px }
 #tools .line { gap: 8px }
 .bars { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 2px; margin: 10px 0 }
 .bars > * { display: grid; text-align: center; gap: 5px; padding: 6px 0; border: 1px solid transparent }
@@ -164,10 +168,45 @@ footer { margin-top: 12px; font-size: 13px }
 .bento .quota { padding: 11px 12px }
 .bento .windows { display: block; margin: 3px 0 8px }
 .bento svg { display: block; width: 100%; max-height: 84px }
-#skills .item button { width: 100%; padding: 10px 0; text-align: left }
 .notice { display: flex; align-items: center; justify-content: space-between; background: var(--oc-subtle); padding: 0 10px; border-radius: 6px; margin-top: 8px }
 .notice button { font-size: 12px; color: var(--oc-primary); min-height: 34px }
 #export:hover { background: #303136 }
 #export:disabled { opacity: .7; cursor: wait }
 #export-status { display: block; margin-top: 8px; text-align: right; overflow-wrap: anywhere; user-select: text }
 #models[aria-busy=true] #list { opacity: .72 }
+
+/* Loading geometry follows the same responsive grids as the live data. */
+:root { --bone: color-mix(in srgb, var(--oc-fg) 10%, transparent) }
+.placeholder, .skeleton .plot span, .skeleton svg, .pending-progress {
+  display: block; background: var(--bone); border-radius: 4px;
+}
+.placeholder { width: min(8em, 80%); height: .85em; margin-block: .325em }
+.value .placeholder, #day .placeholder, .skeleton :is(h2,button) .placeholder, .pending-progress + small .placeholder {
+  display: inline-block; width: min(4em, 65%); height: .75em; margin: 0; vertical-align: middle;
+}
+#day .placeholder { width: 12em; margin-right: auto }
+.skeleton :is(h2,button) .placeholder { width: 3em }
+.pending-progress { height: 5px; margin: 7px 0 5px }
+.pending-progress + small .placeholder { width: 78% }
+.value:has(> .placeholder) { display: flex; align-items: center; height: 1lh }
+.pending-progress + small::before { content: '\200b' }
+#calendar[aria-busy=true] { pointer-events: none }
+.skeleton .bars .placeholder { width: 52%; margin-inline: auto }
+.skeleton .plot span { height: 70%; border-radius: 4px 4px 0 0 }
+.skeleton .legend span { width: 66px; height: 12px; margin: 10px 0 }
+.skeleton .skill-list { display: grid; grid-auto-rows: 32px; align-items: center }
+.skeleton .skill-list span { height: 12px; margin: 0 }
+#tools .legend { min-height: 32px }
+@media (max-width: 470px) {
+  #tools .legend { min-height: 64px; align-content: start }
+}
+#model-loading h3 { display: flex; align-items: center; gap: 8px; font-size: 18px }
+.skeleton .provider-models > div {
+  --fill: linear-gradient(var(--bone) 0 0);
+  height: 40px;
+  background: var(--fill) left center / 42% 12px no-repeat, var(--fill) right center / 32% 12px no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .placeholder, .skeleton .plot span, .skeleton svg, .pending-progress, #calendar[aria-busy=true] .heatmap__cell-slot { animation: breathe 1.3s ease-in-out infinite alternate }
+}
+@keyframes breathe { to { opacity: .55 } }

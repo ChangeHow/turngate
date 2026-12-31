@@ -20,34 +20,35 @@
     <div class="tabs" role="tablist" aria-label="Turngate 面板">
       <button role="tab" id="overview-tab" aria-controls="overview" aria-selected="true">概览</button>
       <button role="tab" id="week-tab" aria-controls="week" aria-selected="false">七日用量</button>
-      <button role="tab" id="tools-tab" aria-controls="tools" aria-selected="false">工具调用</button>
-      <button role="tab" id="skills-tab" aria-controls="skills" aria-selected="false">Agent 活动</button>
+      <button role="tab" id="tools-tab" aria-controls="tools" aria-selected="false">Agent 活动</button>
     </div>
     <div id="overview" role="tabpanel" aria-labelledby="overview-tab">
     <div id="summary">
       <section aria-labelledby="activity-title">
         <div class="line"><div class="section-title"><h2 id="activity-title">每日调用</h2></div><small id="activity-total"></small></div>
-        <div id="calendar"></div>
+        <div id="calendar" aria-busy="true"></div>
         <footer id="day" aria-live="polite" hidden></footer>
       </section>
       <section aria-labelledby="quota-title">
         <div class="line"><div class="section-title"><h2 id="quota-title">厂商额度</h2></div></div>
-        <div id="quotas" class="limits">正在读取…</div>
+        <div id="quotas" class="limits" aria-busy="true"></div>
       </section>
       <section aria-labelledby="today-title">
         <div class="line"><div class="section-title"><h2 id="today-title">今日统计</h2></div><small id="plan"></small></div>
-        <div id="today">正在读取…</div>
+        <div id="today" aria-busy="true"><div class="stats"></div></div>
       </section>
     </div>
     <section id="models" aria-labelledby="models-title">
       <div class="line model-heading"><div class="section-title"><h2 id="models-title">可用模型 <small id="count"></small></h2><div id="actions"></div></div><div id="bulk" hidden></div></div>
-      <p id="message" role="status">正在读取模型…</p>
+      <p id="message" role="status"></p>
+      <div id="model-loading" class="provider skeleton" aria-hidden="true">
+        <h3>OpenAI</h3><div class="provider-models"><div></div><div></div><div></div></div>
+      </div>
       <div id="list" hidden></div>
     </section>
     </div>
     <div id="week" role="tabpanel" aria-labelledby="week-tab" hidden></div>
     <div id="tools" role="tabpanel" aria-labelledby="tools-tab" hidden></div>
-    <div id="skills" role="tabpanel" aria-labelledby="skills-tab" hidden></div>
   </main>
   <script type="module" src="./app.js"></script>
 </body>

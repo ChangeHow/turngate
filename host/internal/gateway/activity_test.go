@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,6 +145,47 @@ func faultSQL(t *testing.T, g *gateway, query string) {
 	defer db.Close()
 	if _, err := db.Exec(query); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBlockedLedgerDoesNotBlockModelOrQuota(t *testing.T) {
+	g := benchGateway(t, "https://fixture.test")
+	const data = `{"usage":{"prompt_tokens":7,"completion_tokens":2}}`
+	g.client.Transport = fixtureHTTP(func(*http.Request) *http.Response {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}
+	})
+	g.stats.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		for range queueSize + batchSize + 1 {
+			r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"fixture"}`))
+			r.Header.Set("Authorization", "Bearer "+benchKey)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != 200 || w.Body.String() != data {
+				done <- false
+				return
+			}
+		}
+		g.rememberCodex(g.active.Load(), time.Now(), []window{{plan: "pro"}})
+		done <- true
+	}()
+	select {
+	case ok := <-done:
+		g.stats.Unlock()
+		if !ok {
+			t.Fatal("telemetry changed a model response")
+		}
+	case <-time.After(3 * time.Second):
+		g.stats.Unlock()
+		<-done
+		t.Fatal("a handler waited for ledger I/O")
+	}
+	if err := g.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diagnosticText(g), "event=usage_dropped") {
+		t.Fatal("missing queue overflow diagnostics")
 	}
 }
 

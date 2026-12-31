@@ -249,6 +249,16 @@ func TestForwardDeliveryFailurePreservesReportedUsage(t *testing.T) {
 	}
 }
 
+// Tests that inspect files or inject write failures need the writer's result.
+func (l *ledger) submit(s settlement) string {
+	r := l.enqueue(submission{settlement: s})
+	if r == nil {
+		return "usage_dropped"
+	}
+	<-r.done
+	return r.failure
+}
+
 // Exercise the same submission and shutdown boundary as the serving Host.
 func (l *ledger) record(at time.Time, key usageKey, c counts, stream ...*transfer) string {
 	x := &transfer{}

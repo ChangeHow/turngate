@@ -71,6 +71,7 @@ func TestModelCancellation(t *testing.T) {
 		t.Fatal("vendor request not cancelled")
 	}
 	s.Close()
+	g.stats.catchUp(t.Context())
 	if c := g.stats.days[today()]["deepseek"]; c.Calls != 1 || c.Failures != 1 || c.Interrupted != 1 || c.Measured != 0 {
 		t.Fatalf("cancelled request: %+v", c)
 	}
@@ -89,6 +90,8 @@ func callGateway(g *gateway, path, key, body string) *httptest.ResponseRecorder 
 	r.Header.Set("Authorization", "Bearer "+key)
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, r)
+	// Callers inspect the private ledger and diagnostics after this fixture.
+	g.stats.catchUp(context.Background())
 	return w
 }
 

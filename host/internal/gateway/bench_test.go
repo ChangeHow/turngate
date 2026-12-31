@@ -175,6 +175,9 @@ func BenchmarkGateway(b *testing.B) {
 
 func checkLedger(t testing.TB, g *gateway, n, size int64) {
 	t.Helper()
+	if err := g.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	l, err := openLedger(g.stats.path)
 	if err != nil {
 		t.Fatal(err)

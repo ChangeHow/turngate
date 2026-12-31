@@ -49,6 +49,7 @@ type gateway struct {
 	stats      *ledger
 	client     *http.Client
 	quotaReads sync.WaitGroup
+	quotaMu    sync.Mutex
 }
 
 func jsonOut(w http.ResponseWriter, v any) {
@@ -170,6 +171,12 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 	path := req.URL.Path
 	if req.Method == "GET" {
 		switch path {
+		case "/v1/usage", "/v1/usage/today", "/v1/tools", "/v1/week", "/v1/week/today":
+			if !g.stats.catchUp(req.Context()) {
+				return
+			}
+		}
+		switch path {
 		case "/v1/models":
 			attempt := g.reloads.Load()
 			r := g.active.Load()
@@ -223,7 +230,9 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		x.via = "relay"
 	}
 	var obj map[string]json.RawMessage
-	if err != nil || json.Unmarshal(b, &obj) != nil {
+	// A complete zstd frame can mask an interrupted HTTP upload when the
+	// decoder looks for the next frame. The wire must also have ended cleanly.
+	if err != nil || upload.err != nil || json.Unmarshal(b, &obj) != nil {
 		kind := "invalid_body"
 		if upload.err != nil || req.Context().Err() != nil {
 			kind = "upload_interrupted"
@@ -287,12 +296,10 @@ func (g *gateway) ServeRequest(w http.ResponseWriter, req *http.Request, relay b
 		outcome, status := "upstream_transport", 502
 		defer func() {
 			end := time.Now()
-			failure := g.stats.submit(observation.Finish(end, usage))
-			x.persist = time.Since(end)
-			if failure != "" {
-				g.events.add(failure, p.vendor, 0, x.persist)
+			job := submission{settlement: observation.Finish(end, usage), model: &modelEvent{end, observation.group, outcome, status, x}}
+			if g.stats.enqueue(job) == nil {
+				g.events.add("usage_dropped", p.vendor, 0, 0)
 			}
-			g.events.model(outcome, status, observation.group, end.Sub(start), usage, &x)
 		}()
 		dispatch := time.Now()
 		res, err := g.client.Do(upstream)

@@ -459,6 +459,12 @@ test('an exited worker never falls back to the retired ledger or replays an in-f
   const request = body({ model: 'deepseek-v4-pro' });
   await (await c.upgrade())('applied');
   assert.match(await (await post(c, request)).text(), /data: \[DONE\]\n\n$/);
+  // HTTP completion no longer acknowledges the asynchronous ledger write.
+  // Establish the durable baseline that must survive killing this worker.
+  const baseline = await usage(c);
+  assert.equal(baseline.unsaved, false);
+  assert.equal(total(baseline.days, 'deepseek').Measured, 1);
+  assert.deepEqual(JSON.parse(await readFile(c.ledger, 'utf8')), baseline.days);
   const held = await post(c, body({ model: 'deepseek-v4-pro', _fixture: 'hold' }));
   const reader = held.body.getReader();
   assert.ok((await reader.read()).value.length > 0);
@@ -650,6 +656,29 @@ test('zstd negotiation reaches Host over the Relay and invalid frames never reac
   assert.deepEqual(total((await usage(c)).days, 'deepseek'), {
     Calls: 3, Measured: 3, Failures: 0, Interrupted: 0, Input: 37035, Output: 837, Cached: 27000, Bytes: data.length * 2 + limit,
   });
+});
+
+test('Host groups skill calls across native protocols without storing argument text', async t => {
+  const c = await cluster();
+  t.after(c.close);
+  const submit = async gpt => {
+    const res = await post(c, JSON.stringify({ _fixture: 'skill', stream: true,
+      ...(gpt ? { model: 'fixture-gpt', input: 'fixture' } : { model: 'fixture-glm', messages: [] }),
+    }), gpt ? '/responses' : chat);
+    assert.equal(res.status, 200);
+    await res.text();
+  };
+  const today = async () => toolReport(await json(c.baseURL, '/tools', c.key)).tools.at(-1);
+  await submit(true);
+  await submit(false);
+  await eventually(async () => (await today()).skills?.['fixture-demo'] === 2, 'both protocols counted once');
+  await c.restartHost();
+  assert.deepEqual((await today()).calls, { skill: 2 });
+  assert.equal((await today()).skills, undefined);
+  const dir = `${c.ledger}.d`;
+  for (const name of await readdir(dir)) assert.ok(!(await readFile(`${dir}/${name}`)).includes('fixture-demo'));
+  await submit(false);
+  await eventually(async () => (await today()).skills?.['fixture-demo'] === 3, 'label resolves earlier counts');
 });
 
 test('native tool arguments arrive before completion, in order, and only usage reaches disk', async t => {

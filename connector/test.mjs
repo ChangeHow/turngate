@@ -17,7 +17,6 @@ import { startService } from './dist/service.js';
 import { Diagnostics } from './dist/diagnostics.js';
 import { refreshGroup } from './page/refresh.ts';
 import { modelFolds } from './page/model-folds.ts';
-import { skillActivity } from './dist/plugin/skills.js';
 
 const key = 'synthetic-device-key-01234567890123456789';
 test('tool reports distinguish missing data, incomplete coverage and zero calls', () => {
@@ -582,21 +581,17 @@ test('weekly history loads lazily, coalesces, replaces today and refetches on Ho
     ['/usage', '/week', '/week/today', '/week/today', '/week/today', '/week']);
 });
 
-test('skill activity counts successful loads and unique active sessions without exposing inputs', () => {
-  let now = new Date(2026, 11, 17);
-  const activity = skillActivity(() => now);
-  const event = { tool: 'skill', input: { id: 'test', extra: key }, sessionID: key, status: 'completed' };
-  activity.observe(event);
-  now = new Date(2026, 11, 30);
-  activity.observe(event);
-  activity.observe(event);
-  activity.observe({ ...event, status: 'error', sessionID: 'other' });
-  activity.observe({ ...event, tool: 'read' });
-  const report = activity.report();
-  assert.equal(report.sessions, 2);
-  assert.deepEqual(report.skills, [{ name: 'test', daily: [0, 0, 0, 0, 0, 0, 2], previous: 1, sessions: 1 }]);
-  assert.ok(!JSON.stringify(report).includes(key));
-  assert.deepEqual(skillActivity().report().skills, []);
+test('Host skill counts are bounded by observed calls and exclude arbitrary labels', () => {
+  const tools = Array.from({ length: 7 }, (_, i) => ({
+    date: `2026-12-2${i}`, requests: 1, complete: 1, partial: 0, unavailable: 0, unsupported: 0,
+    pending: 0, untracked: 0, withTools: 1, multiple: 1, calls: { skill: 2 }, models: { fixture: 2 }, skills: { demo: 1 },
+  }));
+  const report = { tools, unsaved: false };
+  assert.deepEqual(toolReport(report), report);
+  tools[6].skills = { demo: 3 };
+  assert.equal(toolReport(report).tools, null);
+  tools[6].skills = { '/private/path': 1 };
+  assert.equal(toolReport(report).tools, null);
 });
 
 function modelGroup(folds, vendor) {
@@ -940,6 +935,32 @@ test('service authenticates page and Usage requests and forwards only the fields
   }
 });
 
+test('a locked log does not hold the event loop and overflow is counted', async t => {
+  const dir = await temp();
+  const log = new Diagnostics(dir);
+  t.after(async () => {
+    await log.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await log.export(dir);
+  const db = new DatabaseSync(join(dir, 'runtime.sqlite'));
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    log.add('chat', 'ok', 200);
+    // Only a responsive main thread can release this lock before SQLite's
+    // busy timeout. A synchronous writer would drop the first event.
+    await new Promise(resolve => setImmediate(resolve));
+    db.exec('ROLLBACK');
+    await log.export(dir);
+    assert.equal(db.prepare("SELECT sum(count) AS n FROM runtime WHERE scope='chat'").get().n, 1);
+    for (let i = 0; i < 1100; ++i) log.add('responses', 'ok', 200);
+    await log.export(dir);
+    const count = scope => db.prepare('SELECT sum(count) AS n FROM runtime WHERE scope=?').get(scope).n;
+    assert.ok(count('storage') > 0);
+    assert.equal(count('responses') + count('storage'), 1100);
+  } finally { db.close(); }
+});
+
 test('private rolling diagnostics retain classified operations across workspaces and restarts for 72 hours', async t => {
   const dir = await temp();
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -947,7 +968,7 @@ test('private rolling diagnostics retain classified operations across workspaces
   const hour = 3600_000;
   const old = new Diagnostics(dir);
   old.add('setup', 'missing');
-  old.close();
+  await old.close();
   t.mock.timers.tick(2 * hour);
   const first = new Diagnostics(dir), second = new Diagnostics(dir);
   t.after(() => second.close());
@@ -969,9 +990,12 @@ test('private rolling diagnostics retain classified operations across workspaces
   for (const unknown of [key, 'gpt-5.4-unknown', ['deepseek-v4-pro', key]]) {
     first.add('responses', 'http', 503, 4, 3, unknown);
   }
-  first.close();
+  await first.close();
   t.mock.timers.tick(71 * hour);
   second.add('refresh', 'ok', 200, 12);
+  const home = await temp();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await second.export(home);
   const db = join(dir, 'runtime.sqlite');
   assert.equal((await stat(db)).mode & 0o777, 0o600);
   for (const file of await readdir(dir)) {
@@ -1014,17 +1038,17 @@ test('unsafe log storage does not break normal operations or overwrite files', a
   const log = new Diagnostics(dir);
   log.add('setup', 'local');
   await assert.rejects(log.export(dir));
-  log.close();
+  await log.close();
   assert.equal(await readFile(other, 'utf8'), 'unchanged');
   await rm(join(dir, 'runtime.sqlite'));
   const healthy = new Diagnostics(dir);
   await assert.rejects(healthy.export('relative'));
   await assert.rejects(healthy.export(other));
-  healthy.close();
+  await healthy.close();
   assert.equal(await readFile(other, 'utf8'), 'unchanged');
 });
 
-test('Agent activity survives workspace changes and is isolated to one OpenChamber instance', async () => {
+test('page scope survives workspace changes and is isolated to one OpenChamber instance', async () => {
   const root = await temp();
   const first = join(root, 'instance-one');
   const other = join(root, 'instance-two');
@@ -1032,36 +1056,25 @@ test('Agent activity survives workspace changes and is isolated to one OpenChamb
   const cleanups = [];
   async function open(dir, entry = plugin) {
     process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR = dir;
-    const { ctx, toolHooks } = transportContext({});
+    const { ctx } = transportContext({});
     const close = await entry.setup(ctx);
     cleanups.push(close);
-    return { close, observe: toolHooks.get('execute.after') };
+    return { close };
   }
-  const read = (dir, path = '/skills') => call(join(dir, 'guest-data', 'turngate-connector'), {}, path);
-  const load = { tool: 'skill', status: 'completed', sessionID: 'private-session', input: { id: 'fixture-skill' } };
+  const read = dir => call(join(dir, 'guest-data', 'turngate-connector'), {}, '/week');
   try {
     const original = await open(first);
-    original.observe(load);
-    const report = await read(first);
-    const { scope } = await read(first, '/week');
-    assert.equal(report.skills[0].daily.at(-1), 1);
+    const { scope } = await read(first);
     const { default: secondEntry } = await import('./dist/plugin/index.js?second-location');
     const newer = await open(first, secondEntry);
-    assert.deepEqual(await read(first), report);
-    assert.equal((await read(first, '/week')).scope, scope);
-    newer.observe(load);
+    assert.equal((await read(first)).scope, scope);
     await original.close();
-    const combined = await read(first);
-    assert.equal(combined.skills[0].daily.at(-1), 2);
-    assert.equal(combined.skills[0].sessions, 1);
-    assert.equal(combined.sessions, 1);
-    assert.ok(!JSON.stringify(combined).includes(load.sessionID));
+    assert.equal((await read(first)).scope, scope);
     await newer.close();
     await open(first);
-    assert.deepEqual(await read(first), combined);
+    assert.equal((await read(first)).scope, scope);
     await open(other);
-    assert.deepEqual((await read(other)).skills, []);
-    assert.notEqual((await read(other, '/week')).scope, scope);
+    assert.notEqual((await read(other)).scope, scope);
   } finally {
     for (const close of cleanups) await close();
     if (previousRoot === undefined) delete process.env.OPENCHAMBER_PLUGIN_SECRETS_DIR;
@@ -1148,7 +1161,7 @@ test('native adapters use only an ephemeral loopback credential; Usage and disco
     assert.equal(data.data.usage.windows.DeepSeek.valueLabel, '¥10.00');
     const log = new Diagnostics(bridgeDir);
     const report = await readFile((await log.export(dir)).file, 'utf8');
-    log.close();
+    await log.close();
     assert.match(report, /operation=glm result=unavailable/);
     assert.match(report, /operation=retry result=disabled/);
     for (const secret of [key, localToken, target, '10.00 CNY', '¥10.00', 'glm-test']) assert.ok(!report.includes(secret));
@@ -1518,7 +1531,7 @@ test('transport options and original device key bind discovery, native providers
     await cleanup();
     await cleanup();
     assert.equal(closed, 1);
-    assert.equal(context.disposed(), 8);
+    assert.equal(context.disposed(), 7);
   } finally {
     await cleanup?.();
     globalThis.fetch = savedFetch;
@@ -1574,7 +1587,7 @@ test('dist is a standalone executable extension with no runtime dependencies or 
     const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
     for (const field of ['scripts', 'dependencies', 'devDependencies']) assert.equal(manifest[field], undefined);
     assert.deepEqual((await readdir(dir)).sort(), [
-      'bridge.js', 'compat', 'compression.js', 'diagnostics.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
+      'bridge.js', 'compat', 'compression.js', 'diagnostics-worker.js', 'diagnostics.js', 'gateway.js', 'package.json', 'plugin', 'service.js', 'transport.js', 'usage.js',
       'page', 'turngate.svg', 'turngate-compress', 'THIRD_PARTY_NOTICES',
     ].sort());
     const { panel, providerLogos } = manifest.openchamber.contributes;

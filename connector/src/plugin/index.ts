@@ -10,7 +10,7 @@ import { catalog } from '../compat/catalog.js';
 import { configuredVariants, openCode, providerID, providerName } from '../compat/opencode.js';
 import { toolReport, usageReader } from '../usage.js';
 import { delegation } from './delegation.js';
-import { openChamberStateFor } from './skills.js';
+import { openChamberStateFor } from './scope.js';
 import { deviceToken, openTransport, PairingError } from '../transport.js';
 import { registerProvider } from './models.js';
 import { catalogCache } from './cache.js';
@@ -42,13 +42,16 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     if (timer) clearTimeout(timer);
     // A plugin list change replaces this instance while a native reader may
     // still be streaming. Retire its port now, without blocking the successor.
-    const drained = Promise.allSettled([transport?.close()]);
+    let drained = false;
+    const stopped = Promise.allSettled([transport?.close()]).then(([result]) => {
+      drained = true;
+      diagnostics.add('shutdown', result.status === 'fulfilled' ? 'ok' : 'unavailable');
+      return diagnostics.close();
+    });
     await Promise.allSettled([closeIPC?.()]);
     await Promise.allSettled(registrations.reverse().map(registration => registration.dispose()));
-    void drained.then(([result]) => {
-      diagnostics.add('shutdown', result.status === 'fulfilled' ? 'ok' : 'unavailable');
-      diagnostics.close();
-    });
+    // Join idle storage cleanup, but never wait for an active generation.
+    if (drained) await stopped;
   })();
   const track = (registration: Registration | void): void => {
     if (registration) registrations.push(registration);
@@ -217,7 +220,6 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
     const instance = dir ? openChamberStateFor(dir) : undefined;
     const delegates = delegation(ctx);
     if (key && ctx.tool.hook) track(await ctx.tool.hook('execute.before', delegates.before));
-    if (instance && ctx.tool.hook) track(await ctx.tool.hook('execute.after', instance.activity.observe));
     track(await ctx.tool.transform(editor => {
       function add(name: string, description: string, read: () => Promise<unknown>) {
         editor.add({
@@ -274,7 +276,6 @@ export async function setup(ctx: PluginContext, connectTransport: typeof openTra
           const data = key ? (await getJSON('/tools', key, signal, fetch, targetURL)).data : undefined;
           return { ...toolReport(data), scope };
         }
-        if (path === '/skills') return ctx.tool.hook ? instance.activity.report() : { skills: null, sessions: 0, dates: [] };
         if (path === '/quotas') return { ...await usage.quotas(body?.reuse === true), scope };
         if (path === '/today') return usage.today();
         if (path !== '/quota') return run(path, body);

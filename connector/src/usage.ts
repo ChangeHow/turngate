@@ -213,7 +213,15 @@ export function toolReport(data?: UnknownObject): Tools {
     const sum = (r: Record<string, number>) => Object.values(r).reduce((a, b) => a + b, 0);
     const total = sum(calls);
     if (!count(total) || total !== sum(models) || total < withTools + multiple || (!withTools && total)) return missing;
-    tools.push({ date: row.date, ...counts, calls, models });
+    const result: ToolDay = { date: row.date, ...counts, calls, models };
+    if (row.skills !== undefined) {
+      const skills = object(row.skills);
+      if (!valid(skills) || Object.keys(skills).length > 512 ||
+          Object.keys(skills).some(name => !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name)) ||
+          sum(skills) > (calls.skill ?? 0)) return missing;
+      result.skills = skills;
+    }
+    tools.push(result);
   }
   return { tools, unsaved: data.unsaved };
 }

@@ -137,6 +137,9 @@ func TestDeviceRevocationAndDiagnostics(t *testing.T) {
 		t.Fatal("could not revoke the last key")
 	}
 	health(other, 401)
+	if err := g.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	g, err = New(load)
 	if err != nil {
 		t.Fatal(err)

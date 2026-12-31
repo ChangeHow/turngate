@@ -39,7 +39,7 @@ Host HTTP/1.1 请求全部使用 `Authorization: Bearer <访问令牌>`。成功
 | 方法与路径 | 响应 |
 | --- | --- |
 | `GET /health` | `{"ok":true}` |
-| `GET /v1/tools` | `unsaved` 及 `tools` 数组，按 Host 本地日期从早到晚返回近七天所有设备的汇总。每天含 `date`、`requests`，以及合计等于请求数的 `complete`、`partial`、`unavailable`、`unsupported`、`pending`、`untracked`。仅完整请求参与 `withTools`（至少一次发起）、`multiple`（至少两次发起）、`calls`（按工具分类的次数）、`models`（按模型 ID 的次数）。`execute` 只计外层。旧版未采集计入 `untracked`，读取失败返回 503。 |
+| `GET /v1/tools` | `unsaved` 及 `tools` 数组，按 Host 本地日期从早到晚返回近七天所有设备的汇总。每天含 `date`、`requests`，以及合计等于请求数的 `complete`、`partial`、`unavailable`、`unsupported`、`pending`、`untracked`。仅完整请求参与 `withTools`（至少一次发起）、`multiple`（至少两次发起）、`calls`（按工具分类的次数）、`models`（按模型 ID 的次数）。可选 `skills` 按已识别的 Skill 名称统计发起次数，总和不超过 `calls.skill`，差额为未分类。`execute` 只计外层。旧版未采集计入 `untracked`，读取失败返回 503。 |
 | `GET /v1/models` | `data` 列表，元素含唯一 `id`、`vendor`、相对协议 `path` 和可选的 `inputLimit`；顶层可选 `stale` 列出暂时无法更新目录的厂商 |
 | `POST /v1/responses` | Responses 原协议 |
 | `POST /v1/chat/completions` | Chat Completions 原协议 |

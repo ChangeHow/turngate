@@ -42,8 +42,8 @@ func (r *routing) configDigest() [32]byte {
 	return digest([]any{r.profile, r.configured.list.Data})
 }
 
-// Checkpoint runs behind the admission barrier, after all request defers
-// (including the last usage write) and before any replacement can dispatch.
+// Checkpoint runs behind the admission barrier. Wait drains the last queued
+// usage writes before any replacement can dispatch.
 func (g *gateway) Checkpoint() (json.RawMessage, error) {
 	// Grant rotation may outlive a canceled request by many seconds. Keep
 	// serving on the old generation if it is still busy saving the grant.

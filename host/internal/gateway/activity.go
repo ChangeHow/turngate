@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"net/url"
@@ -138,6 +139,12 @@ func openActivity(dir string, write bool) (*sql.DB, error) {
 		db.Close()
 		return nil, errors.New("unsupported activity version")
 	}
+	if write {
+		if _, err := db.Exec(categorySchema); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	return db, nil
 }
 
@@ -167,6 +174,7 @@ type toolMetric struct {
 type activityDelta struct {
 	calls, timed int64
 	tools        map[toolMetric]int64
+	labels       map[string]int64
 	timing       map[int64]timeDelta
 }
 
@@ -174,7 +182,7 @@ type timeDelta struct{ samples, tokens, micros int64 }
 
 type activityBatch map[minuteKey]*activityDelta
 
-func (batch activityBatch) add(s settlement) {
+func (batch activityBatch) add(s settlement) map[string]int64 {
 	k := minuteKey{s.Minute.Format(time.DateOnly), s.Minute.Unix(), s.usageKey}
 	d := batch[k]
 	if d == nil {
@@ -182,7 +190,7 @@ func (batch activityBatch) add(s settlement) {
 		batch[k] = d
 	}
 	d.calls += s.Calls
-	d.addTools(s)
+	labels := d.addTools(s)
 	if s.firstText > 0 {
 		ms := s.firstText.Milliseconds()
 		t := d.timing[ms]
@@ -194,9 +202,10 @@ func (batch activityBatch) add(s settlement) {
 		d.timing[ms] = t
 		d.timed++
 	}
+	return labels
 }
 
-func (d *activityDelta) addTools(s settlement) {
+func (d *activityDelta) addTools(s settlement) map[string]int64 {
 	result := toolResult{}
 	if s.tools != nil {
 		result = s.tools.aggregate()
@@ -222,7 +231,25 @@ func (d *activityDelta) addTools(s settlement) {
 	if n > 1 {
 		d.tools[toolMetric{coverage, "multiple", 0}]++
 	}
+	if coverage != "complete" || len(result.skills) == 0 {
+		return nil
+	}
+	if d.labels == nil {
+		d.labels = make(map[string]int64)
+	}
+	for label, count := range result.skills {
+		d.labels[label] += count
+	}
+	return result.skills
 }
+
+// Only daily category digests and counts reach disk. The label dictionary
+// lives in this Host process and is repopulated by subsequent calls.
+const categorySchema = `CREATE TABLE IF NOT EXISTS categories (
+ day TEXT NOT NULL, digest BLOB NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+ pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,digest)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS category_pending ON categories(day) WHERE pending>0;`
 
 // Stage only aggregate counters. A committed intake can be drained after a
 // crash without replaying a model request or saving an event log.
@@ -239,6 +266,13 @@ func (batch activityBatch) commit(ctx context.Context, db *sql.DB, sequence int6
 			return errors.New("activity sequence changed")
 		}
 		for k, d := range batch {
+			for label, count := range d.labels {
+				digest := sha256.Sum256([]byte(label))
+				if _, err := tx.Exec(`INSERT INTO categories(day,digest,pending) VALUES (?,?,?)
+					ON CONFLICT DO UPDATE SET pending=pending+excluded.pending`, k.Day, digest[:], count); err != nil {
+					return err
+				}
+			}
 			var id int64
 			err := tx.QueryRow(`INSERT INTO minutes(day,minute,vendor,provider,plan,model,tier,calls,timed)
 				VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET calls=calls+excluded.calls,timed=timed+excluded.timed
@@ -269,7 +303,9 @@ func (batch activityBatch) commit(ctx context.Context, db *sql.DB, sequence int6
 // retry safe even if the previous COMMIT result was ambiguous.
 func commitTools(ctx context.Context, db *sql.DB) error {
 	return transaction(ctx, db, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO tools SELECT * FROM pending_tools WHERE true
+		_, err := tx.Exec(`
+			UPDATE categories SET n=n+pending,pending=0 WHERE pending>0;
+			INSERT INTO tools SELECT * FROM pending_tools WHERE true
 			ON CONFLICT DO UPDATE SET n=n+excluded.n;
 			DELETE FROM pending_tools;
 			UPDATE progress SET tools=usage WHERE state=1;`)

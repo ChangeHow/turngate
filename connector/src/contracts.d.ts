@@ -72,11 +72,6 @@ export interface Week {
   days: { date: string; vendors: Partial<Record<Vendor, Sample>> }[] | null;
   unsaved: boolean;
 }
-export interface Skills {
-  dates: string[];
-  sessions: number;
-  skills: { name: string; daily: number[]; previous: number | null; sessions: number }[] | null;
-}
 export interface ToolDay {
   date: string;
   requests: number;
@@ -89,6 +84,7 @@ export interface ToolDay {
   withTools: number;
   multiple: number;
   calls: Record<string, number>;
+  skills?: Record<string, number>;
   models: Record<string, number>;
 }
 export interface Tools {
@@ -98,7 +94,6 @@ export interface Tools {
 export interface PageResponses {
   '/tools': Tools;
   '/week': Week;
-  '/skills': Skills;
   '/export': { file: string };
   '/status': ModelStatus;
   '/refresh': ModelStatus;

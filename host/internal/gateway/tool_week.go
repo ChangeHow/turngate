@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"time"
 )
@@ -20,6 +21,7 @@ type toolDay struct {
 	Multiple    int64            `json:"multiple"`
 	Calls       map[string]int64 `json:"calls"`
 	Models      map[string]int64 `json:"models"`
+	Skills      map[string]int64 `json:"skills,omitempty"`
 }
 
 type toolWeek struct {
@@ -48,7 +50,10 @@ func (l *ledger) toolWeek(ctx context.Context, now time.Time) (toolWeek, error) 
 	}
 	dir, err := detailDir(l.path, false)
 	if err == nil {
-		err = readToolWeek(ctx, dir, report.Tools)
+		l.Lock()
+		labels := maps.Clone(l.skillLabels)
+		l.Unlock()
+		err = readToolWeek(ctx, dir, report.Tools, labels)
 	}
 	if err != nil && !os.IsNotExist(err) {
 		return report, err
@@ -71,7 +76,7 @@ func (l *ledger) toolWeek(ctx context.Context, now time.Time) (toolWeek, error) 
 	return report, nil
 }
 
-func readToolWeek(ctx context.Context, dir string, days []toolDay) error {
+func readToolWeek(ctx context.Context, dir string, days []toolDay, labels map[[32]byte]string) error {
 	db, err := openActivity(dir, false)
 	if err != nil {
 		return err
@@ -79,7 +84,7 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay) error {
 	defer db.Close()
 	// Both rankings come from the same complete calls. Pending and partial
 	// requests contribute only to coverage, never to a tool's share.
-	rows, err := db.QueryContext(ctx, `WITH selected AS (
+	query := `WITH selected AS (
 		SELECT id, day, model FROM minutes WHERE day BETWEEN ? AND ?
 	)
 	SELECT day, model, coverage, metric, tool, sum(n)
@@ -87,8 +92,12 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay) error {
 	WHERE coverage='complete' OR metric='requests'
 	GROUP BY day,model,coverage,metric,tool
 	UNION ALL SELECT day,'','pending','requests',0,sum(n)
-	FROM selected JOIN pending_tools ON bucket=id WHERE metric='requests' GROUP BY day`,
-		days[0].Date, days[6].Date)
+	FROM selected JOIN pending_tools ON bucket=id WHERE metric='requests' GROUP BY day`
+	if len(labels) > 0 {
+		query += ` UNION ALL SELECT day,digest,'complete','category',0,n FROM categories
+			WHERE day BETWEEN ?1 AND ?2 AND n>0`
+	}
+	rows, err := db.QueryContext(ctx, query, days[0].Date, days[6].Date)
 	if err != nil {
 		return err
 	}
@@ -109,6 +118,16 @@ func readToolWeek(ctx context.Context, dir string, days []toolDay) error {
 			return errors.New("invalid tool date")
 		}
 		switch metric {
+		case "category":
+			if len(model) != 32 {
+				return errors.New("invalid category digest")
+			}
+			if name := labels[[32]byte([]byte(model))]; name != "" {
+				if d.Skills == nil {
+					d.Skills = make(map[string]int64)
+				}
+				d.Skills[name] += n
+			}
 		case "requests":
 			switch coverage {
 			case "complete":

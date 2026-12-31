@@ -10,7 +10,7 @@ const $ = (id: string) => document.getElementById(id)!;
 const chart = createRoot($('calendar'));
 const weeks = 53;
 const weekdayWidth = 34;
-let width = 0;
+let width = $('calendar').getBoundingClientRect().width;
 new ResizeObserver(([entry]) => {
   const next = entry?.contentRect.width;
   if (!next || next === width) return;
@@ -19,6 +19,12 @@ new ResizeObserver(([entry]) => {
 }).observe($('calendar'));
 const colors = [1, 2, 3, 4].map(level => `var(--activity-${level})`);
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
+// The Host supplies the authoritative dates once the report arrives.
+export function localDate(offset = 0) {
+  const date = new Date();
+  date.setDate(date.getDate() + offset);
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+}
 function describe(day: CalendarCell) {
   if (!day.known) return `${day.date} · 暂无数据`;
   const tokens = typeof day.meta === 'string' ? day.meta : '— Token';
@@ -39,21 +45,26 @@ export function setTheme(mode: string) {
 function renderChart() {
   if (width <= weekdayWidth || !theme) return;
   const mobile = width < 560;
-  $('day').hidden = !mobile || !values.length;
+  const loading = $('calendar').getAttribute('aria-busy') === 'true';
+  $('day').hidden = !mobile || (!values.length && !loading);
   if (mobile) {
-    if (!values.length) {
+    if (!values.length && !loading) {
       chart.render(null);
-      $('activity-total').textContent = '近 3 周 · —';
+      $('activity-total').textContent = '暂无数据';
       return;
     }
-    const days = values.slice(-21);
+    const days: CalendarDay[] = loading ? Array.from({ length: 21 }, (_, i) =>
+      ({ date: localDate(i - 20), known: false, value: 0 })) : values.slice(-21);
     const label = (d: CalendarDay) => `${d.date.slice(5).replace('-', '/')} · ` +
       (d.known ? `${d.value} 次调用 · ${d.meta}` : '暂无数据');
     function select(day: CalendarDay) {
       selected = day.date;
       $('day').textContent = label(day);
     }
-    select(days.find(d => d.date === selected) ?? days.at(-1)!);
+    if (loading) {
+      $('day').textContent = `${localDate().slice(5).replace('-', '/')} · `;
+      $('day').append(placeholder());
+    } else select(days.find(d => d.date === selected) ?? days.at(-1)!);
     $('activity-total').textContent = '近 3 周';
     chart.render(createElement(Heatmap, {
       ...{ 'data-heatmap-theme': theme },
@@ -66,10 +77,10 @@ function renderChart() {
     }));
     return;
   }
-  $('activity-total').textContent = summary;
+  $('activity-total').textContent = loading ? `近 ${weeks} 周` : summary;
   // An empty calendar still has 53 weeks. Until the Host supplies its date,
   // let the library mark every slot as unknown instead of inventing zeroes.
-  const to = values.at(-1)?.date ?? new Date().toISOString().slice(0, 10);
+  const to = values.at(-1)?.date ?? localDate();
   const available = width - weekdayWidth;
   const gap = Math.min(3, Math.floor(available / (weeks * 4)));
   const cellSize = (available - (weeks - 1) * gap) / weeks;
@@ -84,7 +95,9 @@ function renderChart() {
 }
 
 function calendar({ days }: Activity) {
+  $('calendar').removeAttribute('aria-busy');
   if (!days) {
+    if (!values.length) renderChart();
     $('activity-total').textContent = values.length ? '刷新失败，保留上次数据' : '暂无数据';
     return;
   }
@@ -100,13 +113,20 @@ function calendar({ days }: Activity) {
   renderChart();
 }
 
+function placeholder() {
+  const span = document.createElement('span');
+  span.className = 'placeholder';
+  return span;
+}
+
 function metric(label: string, value?: string | null, unit?: string) {
   const item = document.createElement('div');
   const title = document.createElement('small');
   title.textContent = label;
   const text = document.createElement('div');
   text.className = 'value';
-  text.textContent = value ?? '—';
+  if (value === undefined) text.append(placeholder());
+  else text.textContent = value ?? '—';
   if (unit) {
     const suffix = document.createElement('small');
     suffix.textContent = unit;
@@ -134,7 +154,7 @@ function period(vendor: string, name: string, remaining: number, resetAt?: numbe
   return item;
 }
 
-function quotaCard({ label, windows, status }: Quota) {
+function quotaCard({ label, windows, status }: Quota | { label: string; windows: string[]; status: 'loading' }) {
   const card = document.createElement('article');
   card.className = 'quota';
   const title = document.createElement('h3');
@@ -143,6 +163,22 @@ function quotaCard({ label, windows, status }: Quota) {
   const items = document.createElement('div');
   items.className = 'windows';
   card.append(title, items);
+  if (Array.isArray(windows)) {
+    for (const name of windows) {
+      const item = metric(name);
+      if (name === '账户余额') card.classList.add('balance');
+      else {
+        const bar = document.createElement('div');
+        bar.className = 'pending-progress';
+        const reset = document.createElement('small');
+        reset.append(placeholder());
+        item.append(bar, reset);
+      }
+      items.append(item);
+    }
+    if (windows.length > 1) card.classList.add('wide');
+    return card;
+  }
   if (status !== 'ok') {
     const note = document.createElement('small');
     note.textContent = status === 'unsupported' ? '暂不支持额度查询' : '额度暂不可用';
@@ -165,11 +201,13 @@ function quotaCard({ label, windows, status }: Quota) {
 }
 
 function limits({ quotas }: PageResponses['/quotas']) {
+  $('quotas').removeAttribute('aria-busy');
   $('quotas').replaceChildren(...quotas.map(quotaCard));
   if (!quotas.length) $('quotas').textContent = '额度暂不可用';
 }
 
 function statistics({ today, unsaved }: Today) {
+  $('today').removeAttribute('aria-busy');
   $('plan').textContent = unsaved ? '统计尚未写入磁盘' : '';
   const stats = document.createElement('div');
   stats.className = 'stats';
@@ -188,6 +226,15 @@ function statistics({ today, unsaved }: Today) {
   $('today').replaceChildren(stats);
 }
 
+$('quotas').append(
+  quotaCard({ label: 'GPT', windows: ['每周剩余'], status: 'loading' }),
+  quotaCard({ label: 'GLM', windows: ['5 小时剩余', '每周剩余'], status: 'loading' }),
+  quotaCard({ label: 'DeepSeek', windows: ['账户余额'], status: 'loading' }),
+);
+$('today').firstElementChild!.append(...['今日调用', '今日 Token', '缓存命中率', '已计量调用'].map(label => metric(label)));
+prependBrand($('model-loading').querySelector('h3')!, 'gpt');
+setTheme(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+
 export function setupSummary(request: PageRequest) {
   const usage = refreshGroup([], 30_000, async initial => {
     const result = await request('/activity', { reuse: initial }).catch(() => null);
@@ -199,7 +246,7 @@ export function setupSummary(request: PageRequest) {
   const quota = refreshGroup([], 300_000, async initial => {
     const result = await request('/quotas', { reuse: initial }).catch(() => null);
     const failed = !result || result.quotas.length > 0 && result.quotas.every(q => q.status === 'unavailable');
-    if (!failed || !$('quotas').childElementCount) limits(result ?? { quotas: [] });
+    if (!failed || $('quotas').hasAttribute('aria-busy') || !$('quotas').childElementCount) limits(result ?? { quotas: [] });
     $('quota-title').textContent = failed ? '厂商额度 · 暂未更新' : '厂商额度';
     return result?.ageMs;
   }, true);

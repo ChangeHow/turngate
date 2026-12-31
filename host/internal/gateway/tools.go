@@ -3,12 +3,13 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 // Observe borrows the current frame. Aggregate runs once after the request
-// ends. Neither protocol reads tool arguments, results or input history.
+// ends. Only skill calls need a bounded identifier from their arguments.
 type toolParser interface {
 	observe(*responseFrame, string)
 	aggregate() toolResult
@@ -22,6 +23,59 @@ const (
 type toolResult struct {
 	seen, partial bool
 	calls         map[int]int64
+	skills        map[string]int64
+}
+
+var skillID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// Never copy large argument payloads into a second decoding buffer.
+type argumentFragment []byte
+
+func (f *argumentFragment) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 1024 {
+		raw = []byte("!")
+	}
+	*f = append((*f)[:0], raw...)
+	return nil
+}
+
+type skillArgs string
+
+func (a *skillArgs) append(raw argumentFragment) {
+	if len(raw) == 0 || *a == "!" {
+		return
+	}
+	var part string
+	if json.Unmarshal(raw, &part) != nil || len(*a)+len(part) > 512 {
+		*a = "!"
+		return
+	}
+	*a += skillArgs(part)
+}
+
+func (a skillArgs) label() string {
+	var input struct{ ID, Name string }
+	if json.Unmarshal([]byte(a), &input) != nil {
+		return ""
+	}
+	if input.ID == "" {
+		input.ID = input.Name
+	}
+	if !skillID.MatchString(input.ID) {
+		return ""
+	}
+	return input.ID
+}
+
+func isSkill(name string) bool { return strings.TrimPrefix(name, "functions.") == "skill" }
+
+func (r *toolResult) addSkill(label string) {
+	if label != "" {
+		if r.skills == nil {
+			r.skills = make(map[string]int64)
+		}
+		r.skills[label]++
+	}
 }
 
 // Append only: the index is the stored category. Zero denotes a request
@@ -48,7 +102,11 @@ func (r *toolResult) add(name string) {
 type toolItem struct {
 	Type, Name, Status string
 	Index              *int
-	Function           struct{ Name string }
+	Arguments          argumentFragment
+	Function           struct {
+		Name      string
+		Arguments argumentFragment
+	}
 }
 
 func (r *toolResult) items(raw []byte, consume func(int, toolItem)) {
@@ -84,6 +142,7 @@ func toolIndex(raw []byte, fallback int) int {
 type chatSlot struct{ choice, index int }
 type chatName struct {
 	parts   []string
+	args    skillArgs
 	invalid bool
 }
 
@@ -154,9 +213,13 @@ func (t *chatTools) observe(e *responseFrame, _ string) {
 			if name != "" {
 				if snapshot {
 					entry.parts = nil
+					entry.args = ""
 				}
 				entry.parts = append(entry.parts, name)
 				t.fragments++
+			}
+			if isSkill(strings.Join(entry.parts, "")) {
+				entry.args.append(item.Function.Arguments)
 			}
 			t.names[key] = entry
 		})
@@ -179,7 +242,11 @@ func (t *chatTools) aggregate() toolResult {
 			continue
 		}
 		observed[slot.choice] = true
-		r.add(strings.Join(entry.parts, ""))
+		name := strings.Join(entry.parts, "")
+		r.add(name)
+		if isSkill(name) {
+			r.addSkill(entry.args.label())
+		}
 	}
 	if len(observed) < len(t.finished) {
 		r.partial = true
@@ -189,6 +256,7 @@ func (t *chatTools) aggregate() toolResult {
 
 type responseCall struct {
 	name          string
+	label         string
 	done, invalid bool
 }
 
@@ -201,9 +269,25 @@ func (t *responsesTools) item(index int, item toolItem, done bool) {
 	switch item.Type {
 	case "function_call", "custom_tool_call":
 		t.track(index, item.Name, done && (item.Status == "" || item.Status == "completed"))
+		if item.Type == "function_call" && len(item.Arguments) > 0 {
+			t.identify(index, item.Arguments)
+		}
 	case "message", "reasoning", "compaction":
 	default:
 		t.partial = true
+	}
+}
+
+func (t *responsesTools) identify(index int, raw argumentFragment) {
+	call := t.callsByIndex[index]
+	if !isSkill(call.name) {
+		return
+	}
+	var args skillArgs
+	args.append(raw)
+	if label := args.label(); label != "" {
+		call.label = label
+		t.callsByIndex[index] = call
 	}
 }
 
@@ -234,7 +318,11 @@ func (t *responsesTools) observe(e *responseFrame, event string) {
 		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
 		// Keep only the slot. A later completed item may resolve it.
 		t.seen = true
-		t.track(toolIndex(e.OutputIndex, -1), "", false)
+		index := toolIndex(e.OutputIndex, -1)
+		t.track(index, "", false)
+		if event == "response.function_call_arguments.done" {
+			t.identify(index, e.Arguments)
+		}
 	case "response.output_item.added", "response.output_item.done":
 		t.seen = true
 		var item toolItem
@@ -266,6 +354,7 @@ func (t *responsesTools) aggregate() toolResult {
 	for _, call := range t.callsByIndex {
 		if call.done && !call.invalid {
 			r.add(call.name)
+			r.addSkill(call.label)
 		} else {
 			r.partial = true
 		}

@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { PageRequest, Skills, ToolDay, Tools, Vendor, Week } from '../src/contracts.js';
+import type { PageRequest, ToolDay, Tools, Vendor, Week } from '../src/contracts.js';
 import { refreshGroup } from './refresh.js';
+import { localDate } from './summary.js';
 
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const names = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' };
+const metrics = ['缓存命中率', 'TPS', '峰值 QPM', 'TTFT · 中位数'];
 // The SDK sets color-scheme on the document when the host switches themes.
 const vendorColors = {
   gpt: 'light-dark(#05a27c, #008768)',
@@ -78,7 +80,7 @@ function Report({ days, unsaved }: Week) {
       </button>;
     })}</div>
     <div className="bento" role="tabpanel" aria-label={`${names[current]} ${days[index]!.date}`}>
-      {['缓存命中率', 'TPS', '峰值 QPM', 'TTFT · 中位数'].map((name, k) => {
+      {metrics.map((name, k) => {
         const values = days.map(d => d.vendors[current]?.metrics[k] ?? null);
         const v = values[index];
         return <article className="quota" key={name}>
@@ -92,86 +94,97 @@ function Report({ days, unsaved }: Week) {
   </>;
 }
 
+function Distribution({ days, selected, choose, skills = false }: {
+  days: ToolDay[]; selected: number; choose: (i: number) => void; skills?: boolean;
+}) {
+  const [focus, set] = useState('');
+  const daily = days.map(d => {
+    if (!skills) return new Map(Object.entries(d.calls));
+    const counts = new Map(Object.entries(d.skills ?? {}));
+    const unknown = (d.calls.skill ?? 0) - sum([...counts.values()]);
+    if (unknown) counts.set('未分类', unknown);
+    return counts;
+  });
+  // Keep stack order and colors stable while the selected day's ranking changes.
+  const names = [...new Set(daily.flatMap(d => [...d.keys()]))];
+  const rows = names.map(name => {
+    const values = daily.map(d => d.get(name) ?? 0);
+    return { name, values, week: sum(values) };
+  }).sort((a, b) => b.week - a.week);
+  if (!skills && rows.length > 4) {
+    const rest = rows.splice(4);
+    rows.push({ name: '其他', values: days.map((_, i) => sum(rest.map(r => r.values[i]!))), week: sum(rest.map(r => r.week)) });
+  }
+  const ranking = rows.map((r, i) => ({ name: r.name, i, n: selected < 0 ? r.week : r.values[selected]! }))
+    .filter(r => r.n).sort((a, b) => b.n - a.n);
+  const total = sum(ranking.map(r => r.n));
+  const available = selected < 0 ? days.some(d => d.complete) : days[selected]!.complete > 0;
+  const title = skills ? 'Skill 调用' : '工具调用';
+  const focused = ranking.find(r => r.name === focus)?.i ?? -1;
+  return <section aria-label={title}>
+    <div className="line"><h2>{title} {available ? `${total.toLocaleString()} 次` : '—'}</h2>
+      <small>{!skills && '全部设备 · '}{selected < 0 ? '近 7 天' : days[selected]!.date}</small></div>
+    <Bars dates={days.map(d => d.date)} columns={days.map((d, i) => !d.complete ? [null] :
+      rows.length ? rows.map(r => r.values[i]!) : [0])} unit={`次${title}`} selected={selected} choose={choose} focus={focused}/>
+    <div className={skills ? 'skill-list' : 'legend'}>
+      {ranking.map(({ name, n, i }) => <button key={name} className="bulk-action" aria-pressed={focused === i}
+        onClick={() => set(focused === i ? '' : name)}>
+        <span><i style={{ background: color(i) }}/>{!skills && name === 'other' ? '其他工具' : name}</span>
+        {skills && <span className="track"><span style={{ width: `${100 * n / ranking[0]!.n}%`, background: color(i) }}/></span>}
+        <small>{n.toLocaleString()}</small>
+      </button>)}
+    </div>
+  </section>;
+}
+
 function ToolActivity({ days, unsaved }: { days: ToolDay[]; unsaved: boolean }) {
   const [date, select] = useState('');
-  const [field, group] = useState<'calls' | 'models'>('calls');
   const selected = days.findIndex(d => d.date === date);
-  const range = selected < 0 ? days : [days[selected]!];
-  const totals = (key: keyof Omit<ToolDay, 'date' | 'models' | 'calls'>) => sum(range.map(d => d[key]));
-  const names = [...new Set(days.flatMap(d => Object.keys(d[field])))];
-  const value = (d: ToolDay, name: string) => Object.hasOwn(d[field], name) ? d[field][name]! : 0;
-  const rows = names.map(name => ({ name, n: sum(range.map(d => value(d, name))) })).sort((a, b) => b.n - a.n);
-  const total = sum(rows.map(r => r.n));
-  const complete = totals('complete');
+  const choose = (i: number) => select(i === selected ? '' : days[i]!.date);
   return <>
     {unsaved && <p role="status">Host 有用量尚未保存</p>}
-    <section>
-      <div className="line"><h2>工具发起 {complete ? total.toLocaleString() : '—'} 次</h2>
-        <small>全部设备 · {selected < 0 ? '近 7 天' : date}</small></div>
-      <Bars dates={days.map(d => d.date)} columns={days.map(d => !d.complete ? [null] :
-        rows.length ? rows.map(r => value(d, r.name)) : [0])} unit="次" selected={selected}
-        choose={i => select(i === selected ? '' : days[i]!.date)}/>
-      <small>{selected < 0 ? '点日期查看当天' : '再点选中日期返回近 7 天'} · 仅统计完整请求</small>
-      <div className="bento">
-        <div className="quota"><small>含工具的请求</small><h2>{complete ? totals('withTools') : '—'}</h2></div>
-        <div className="quota"><small>其中发起多次</small><h2>{complete ? totals('multiple') : '—'}</h2></div>
-      </div>
-      <details><summary>完整采集 {complete} / {totals('requests')} 次请求</summary>
-        <small>部分 {totals('partial')} · 不可用 {totals('unavailable')} · 不支持 {totals('unsupported')} · 待处理 {totals('pending')} · 未采集 {totals('untracked')}</small>
-      </details>
-    </section>
-    <div className="tabs">
-      <button aria-pressed={field === 'calls'} onClick={() => group('calls')}>工具排行</button>
-      <button aria-pressed={field === 'models'} onClick={() => group('models')}>模型分布</button>
-    </div>
-    {!total && <p>{complete ? '完整请求中没有工具调用' : '所选时段暂无完整采集的请求'}</p>}
-    {rows.map(({ name, n }, i) => n > 0 && <div key={name} className="line item">
-      <span className="label"><i style={{ background: color(i) }}/>{name}</span>
-      <small>{n.toLocaleString()} 次 · {(n * 100 / total).toFixed(1)}%</small>
-    </div>)}
-    <p><small>按模型发起次数统计，执行结果未知。execute 只计外层。Skill 成功加载见「Agent 活动」。</small></p>
+    <Distribution days={days} selected={selected} choose={choose}/>
+    <Distribution days={days} selected={selected} choose={choose} skills/>
   </>;
 }
 
-function Activity({ skills, sessions, dates }: Skills) {
-  const [focus, set] = useState('');
-  const rows = (skills ?? []).map(s => ({ ...s, total: sum(s.daily) })).sort((a, b) => b.total - a.total);
-  const total = sum(rows.map(r => r.total));
-  if (!total) return <p>当前 OpenChamber 实例暂无 Skill 加载记录</p>;
-  return <>
-    <Bars dates={dates} columns={dates.map((_, i) => rows.map(r => r.daily[i]!))} focus={rows.findIndex(r => r.name === focus)}/>
-    <div className="line"><small>Skill · 近 7 天</small><small>次数 · 占比 · 较上周</small></div>
-    {rows.map(({ name, previous, total: n, sessions: count }, i) => {
-      const diff = previous ? Math.round((n / previous - 1) * 100) : 0;
-      return <div className="item" key={name}>
-        <button className="line bulk-action" aria-expanded={name === focus} onClick={() => set(name === focus ? '' : name)}>
-          <span className="label"><i style={{ background: color(i) }}/>{name}</span>
-          <small>{n} · {Math.round(100 * n / total)}% · {previous == null ? '—' : previous ? `${diff > 0 ? '+' : ''}${diff}%` : '新增'}</small>
-        </button>
-        {name === focus && <small>覆盖 {count} / {sessions} 个使用工具的会话</small>}
-      </div>;
-    })}
-    <small>当前 OpenChamber 实例 · 仅统计本次运行期间的成功加载</small>
-  </>;
+function Loading({ week }: { week: boolean }) {
+  const bars = <div className="bars">{Array.from({ length: 7 }, (_, i) =>
+    <div key={i}><small className="placeholder"/><span className="plot"><span/></span><small>{i === 6 ? '今天' : localDate(i - 6).slice(-2)}</small></div>)}</div>;
+  return <div className="skeleton" aria-busy="true" aria-label="正在读取">
+    {week ? <>
+      {bars}
+      <div className="tabs vendors">{Object.values(names).map(name => <button disabled key={name}>{name} <span className="placeholder"/></button>)}</div>
+      <div className="bento">{metrics.map(name => <article key={name} className="quota">
+        <small>{name}</small><div className="windows"><div className="value"><span className="placeholder"/></div></div>
+        <svg viewBox="0 0 140 40"/>
+      </article>)}</div>
+    </> : [0, 1].map(i => <section key={i}>
+      <div className="line"><h2>{i ? 'Skill 调用' : '工具调用'} <span className="placeholder"/></h2><small>{i === 0 && '全部设备 · '}近 7 天</small></div>
+      {bars}
+      <div className={i ? 'skill-list' : 'legend'}>{Array.from({ length: i ? 3 : 5 }, (_, j) =>
+        <span className="placeholder" key={j}/>)}</div>
+    </section>)}
+  </div>;
 }
 
 export function reports(request: PageRequest) {
-  return (['week', 'tools', 'skills'] as const).map(id => {
+  return (['week', 'tools'] as const).map(id => {
     const root = createRoot(document.getElementById(id)!);
-    let saved: Week | Tools | Skills | undefined;
+    let saved: Week | Tools | undefined;
     let time = '';
     function render(failed: boolean) {
       root.render(<>
-        {failed && <div className="notice" role="status"><small>{saved ? `暂未更新 · 数据截至 ${time}` : id === 'skills' ? 'Skill 统计暂不可用' : '数据暂不可用'}</small>
+        {failed && <div className="notice" role="status"><small>{saved ? `暂未更新 · 数据截至 ${time}` : '数据暂不可用'}</small>
           <button className="bulk-action" onClick={() => group.refresh()}>重试</button></div>}
-        {saved ? 'days' in saved ? <Report {...saved}/> : 'tools' in saved ?
-          <ToolActivity days={saved.tools!} unsaved={saved.unsaved}/> : <Activity {...saved}/> : !failed && <p>正在读取…</p>}
+        {saved ? 'days' in saved ? <Report {...saved}/> :
+          <ToolActivity days={saved.tools!} unsaved={saved.unsaved}/> : !failed && <Loading week={id === 'week'}/>}
       </>);
     }
     const group = refreshGroup([], 30000, async () => {
       if (!saved) render(false);
       const result = await request(`/${id}` as const).catch(() => null);
-      if (!result || ('days' in result ? !result.days : 'tools' in result ? !result.tools : !result.skills)) return render(true);
+      if (!result || ('days' in result ? !result.days : !result.tools)) return render(true);
       saved = result;
       time = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
       render(false);

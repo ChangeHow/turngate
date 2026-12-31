@@ -196,7 +196,8 @@ turngate usage --tier fast --last 24h --by model
 | `relay_first_http`、`relay_tls_failed`、`relay_no_http` | 每条远端连接只记一次。前者包含内层 TLS 握手及首次 HTTP 活动前的等待；后两者区分握手未完成和握手后未收到 HTTP 活动 |
 | `via`、`upload`、`headers` | `local` 或 `relay` 入口；读取并解压上传体的耗时；从提交厂商请求到收到响应头的耗时 |
 | `first_write`、`first_event` | 从 Host 进入处理到首次成功写回、首个完整 SSE 数据事件写回。事件可能只是元数据，设备显示首字的时间需结合客户端判断 |
-| `write`、`slowest_write_ms`、`slowest_read_ms`、`persist` | 每次调用累计写回耗时、窗口内最慢单次写回和上游读取、用量落盘耗时。各计时可能重叠，不能直接相加 |
+| `write`、`slowest_write_ms`、`slowest_read_ms`、`persist` | 每次调用累计写回耗时、窗口内最慢单次写回和上游读取、请求结束到后台用量保存完成的耗时（含排队）。模型请求不等 `persist`，各计时不能直接相加 |
+| `usage_dropped`、`quota_snapshot_dropped` | 后台队列已满，分别表示丢弃的模型统计和额度快照。`unsaved` 仅反映已接收的用量写入状态，无法反映这些缺口 |
 | `upload_bytes`、`decoded_bytes`、`response_bytes` | 读取的请求体、解压后请求体、写回的模型响应体字节数，不含 TLS 等开销 |
 | `format=sse_fallback`、`stage`、`measured` | 上游未声明媒体类型，Host 按出站流式请求识别 SSE。结合 `terminal`、`missing_terminal`、`read_timeout` 或 `write` 判断结束位置；对照 `input`、`output`、`cached` 核对计量 |
 | `stage=terminal_unexpected_eof` | Host 已转发完整的 SSE 结束事件，随后上游 HTTP 响应意外截断。Host 正常结束下游响应，保留厂商报告的成功、失败或取消结果 |

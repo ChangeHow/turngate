@@ -15,6 +15,7 @@ import (
 )
 
 func diagnosticText(g *gateway) string {
+	g.stats.catchUp(context.Background())
 	var out bytes.Buffer
 	g.events.flush(log.New(&out, "", 0))
 	return out.String()

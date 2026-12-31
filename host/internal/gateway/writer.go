@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"os"
@@ -11,10 +12,26 @@ import (
 )
 
 const batchSize = 64
+const queueSize = 1024
 
 type submission struct {
 	settlement
-	saved chan string
+	quota   *codexSnapshot
+	model   *modelEvent
+	receipt *receipt
+}
+
+type receipt struct {
+	done    chan struct{}
+	failure string
+}
+
+type modelEvent struct {
+	end     time.Time
+	group   billing
+	outcome string
+	status  int
+	x       transfer
 }
 
 type analysisBatch struct {
@@ -29,6 +46,7 @@ type analysisBatch struct {
 type ledgerWriter struct {
 	mu    sync.Mutex
 	queue chan submission
+	last  <-chan struct{}
 	done  chan struct{}
 	err   error
 
@@ -46,12 +64,15 @@ func (l *ledger) startWriter() {
 	if w.queue != nil {
 		return
 	}
-	if w.done != nil {
-		// A previous checkpoint timed out. Do not start a second writer.
-		<-w.done
-	}
-	w.queue, w.done = make(chan submission, batchSize), make(chan struct{})
-	go l.writeLoop(w.queue, w.done)
+	previous := w.done
+	w.queue, w.done = make(chan submission, queueSize), make(chan struct{})
+	go func(queue <-chan submission, done chan<- struct{}) {
+		// After a timed-out checkpoint, only the consumer waits for its predecessor.
+		if previous != nil {
+			<-previous
+		}
+		l.writeLoop(queue, done)
+	}(w.queue, w.done)
 }
 
 // RecoverAnalysis is for the initial serving process only. A preflight
@@ -66,13 +87,34 @@ func (g *gateway) RecoverAnalysis() {
 	l.startWriter()
 }
 
-func (l *ledger) submit(s settlement) string {
-	job := submission{s, make(chan string, 1)}
+func (l *ledger) enqueue(job submission) *receipt {
 	l.writer.mu.Lock()
+	defer l.writer.mu.Unlock()
 	l.startWriter()
-	l.writer.queue <- job
+	job.receipt = &receipt{done: make(chan struct{})}
+	select {
+	case l.writer.queue <- job:
+		l.writer.last = job.receipt.done
+		return job.receipt
+	default:
+		return nil
+	}
+}
+
+// A report can wait for its snapshot without holding up any model POST.
+func (l *ledger) catchUp(ctx context.Context) bool {
+	l.writer.mu.Lock()
+	last := l.writer.last
 	l.writer.mu.Unlock()
-	return <-job.saved
+	if last == nil {
+		return true
+	}
+	select {
+	case <-last:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // Called behind the admission barrier. A successful return leaves no timer,
@@ -110,27 +152,61 @@ func (l *ledger) drain(ctx context.Context) error {
 }
 
 func (l *ledger) writeLoop(queue <-chan submission, done chan<- struct{}) {
-	// Keep slow analysis off the next POST's path. Bound the backlog and
-	// apply backpressure rather than silently dropping observations.
+	// Slow analysis can delay the writer, never the model handler.
 	analysis := make(chan analysisBatch, 8)
 	go l.analyze(analysis, done)
 	defer close(analysis)
 	for first := range queue {
-		batch := []submission{first}
 		// Never hold the first settlement for a timer or another POST.
-		for ready := min(len(queue), batchSize-1); ready > 0; ready-- {
-			batch = append(batch, <-queue)
+		n := 1 + min(len(queue), batchSize-1)
+		batch := make([]submission, 0, n)
+		var quotas []submission
+		for i := 0; i < n; i++ {
+			job := first
+			if i > 0 {
+				job = <-queue
+			}
+			if job.quota != nil {
+				quotas = append(quotas, job)
+			} else {
+				batch = append(batch, job)
+			}
 		}
-		staged := make(chan struct{})
-		l.Lock()
-		failure := l.saveUsage(batch)
-		l.staged = staged
-		l.Unlock()
-		for _, job := range batch {
-			job.saved <- failure
+		if len(quotas) > 0 {
+			// Only the most recent successful observation is displayed.
+			dir, err := detailDir(l.path, true)
+			if err != nil || saveJSON(filepath.Join(dir, "codex.json"), quotas[len(quotas)-1].quota) != nil {
+				l.writer.events.add("quota_snapshot_failed", "gpt", 0, 0)
+			}
 		}
-		// A crash between this receipt and intake is visible as untracked.
-		analysis <- analysisBatch{batch, failure == "", staged}
+		var staged chan struct{}
+		var failure string
+		if len(batch) > 0 {
+			staged = make(chan struct{})
+			l.Lock()
+			failure = l.saveUsage(batch)
+			l.staged = staged
+			l.Unlock()
+		}
+		for i, job := range batch {
+			if m := job.model; m != nil {
+				m.x.persist = time.Since(m.end)
+				if failure != "" {
+					l.writer.events.add(failure, m.group.Vendor, 0, m.x.persist)
+				}
+				l.writer.events.model(m.outcome, m.status, m.group, m.end.Sub(m.x.start), job.bucket.counts, &m.x)
+				batch[i].model = nil
+			}
+			job.receipt.failure = failure
+			close(job.receipt.done)
+		}
+		for _, job := range quotas {
+			close(job.receipt.done)
+		}
+		if len(batch) > 0 {
+			// A crash between this receipt and intake is visible as untracked.
+			analysis <- analysisBatch{batch, failure == "", staged}
+		}
 	}
 }
 
@@ -178,7 +254,18 @@ func (l *ledger) accept(batch analysisBatch) {
 		w.pending = make(activityBatch)
 	}
 	for _, job := range batch.jobs {
-		w.pending.add(job.settlement)
+		if labels := w.pending.add(job.settlement); len(labels) > 0 {
+			l.Lock()
+			if l.skillLabels == nil {
+				l.skillLabels = make(map[[32]byte]string)
+			}
+			for label := range labels {
+				if len(l.skillLabels) < 512 {
+					l.skillLabels[sha256.Sum256([]byte(label))] = label
+				}
+			}
+			l.Unlock()
+		}
 	}
 	if batch.saved && (w.open(l.path) != nil || w.stage() != nil) {
 		w.report("usage_activity_failed")
