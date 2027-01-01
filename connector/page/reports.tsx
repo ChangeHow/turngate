@@ -127,9 +127,14 @@ function Distribution({ days, selected, choose, skills = false }: {
 }
 
 function ToolActivity({ days, unsaved }: { days: ToolDay[]; unsaved: boolean }) {
-  const [date, select] = useState('');
-  const selected = days.findIndex(d => d.date === date);
-  const choose = (i: number) => select(i === selected ? '' : days[i]!.date);
+  // Follow the Host's current day by default; null shows the seven-day total.
+  const [date, select] = useState<string | null>();
+  const today = days.length - 1;
+  const selected = date === undefined ? today : days.findIndex(d => d.date === date);
+  function choose(i: number) {
+    if (i === selected) select(null);
+    else select(i === today ? undefined : days[i]!.date);
+  }
   return <>
     {unsaved && <p role="status">Host 有用量尚未保存</p>}
     <Distribution days={days} selected={selected} choose={choose}/>
@@ -149,7 +154,7 @@ function Loading({ week }: { week: boolean }) {
         <svg viewBox="0 0 140 40"/>
       </article>)}</div>
     </> : [0, 1].map(i => <section key={i}>
-      <div className="line"><h2>{i ? 'Skill 调用' : '工具调用'} <span className="placeholder"/></h2><small>{i === 0 && '全部设备 · '}近 7 天</small></div>
+      <div className="line"><h2>{i ? 'Skill 调用' : '工具调用'} <span className="placeholder"/></h2><small>全部设备 · 今天</small></div>
       {bars}
       <div className={i ? 'skill-list' : 'legend'}>{Array.from({ length: i ? 3 : 5 }, (_, j) =>
         <span className="placeholder" key={j}/>)}</div>
