@@ -9,8 +9,15 @@ h1 { font-size: 18px; line-height: 22px; margin: 0 auto 0 0; position: relative;
 h2 { font-size: 14px; margin: 0 }
 h1,h2 { font-weight: 600 }
 .model-heading { margin: 26px 0 10px }
-#summary section { margin-top: 24px; font-size: 13px; font-variant-numeric: tabular-nums }
-#summary .line { margin-bottom: 10px }
+#summary section {
+  margin-top: 14px; padding: 15px 16px 16px; font-size: 13px; font-variant-numeric: tabular-nums;
+  border: 1px solid color-mix(in srgb, var(--oc-border) 82%, var(--oc-bg)); border-radius: 16px;
+  background: color-mix(in srgb, var(--oc-fg) 2.2%, var(--oc-bg));
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--oc-fg) 3%, transparent);
+}
+#summary section:first-child { margin-top: 20px }
+#summary .line { margin-bottom: 12px }
+#summary h2 { letter-spacing: .01em }
 #calendar .heatmap__row-labels { width: var(--weekday-width); margin: 0; padding-right: 8px }
 #calendar .heatmap__row-label { justify-content: flex-start }
 #calendar .heatmap__legend { justify-content: flex-end }
@@ -31,13 +38,20 @@ h1,h2 { font-weight: 600 }
 }
 #calendar .heatmap__cell-slot:focus-visible { outline-color: var(--oc-focus) }
 #calendar .heatmap__tooltip { white-space: pre-line }
-#summary { container-type: inline-size; border-bottom: 1px solid var(--oc-border); padding-bottom: 16px }
+#summary { container-type: inline-size; border-bottom: 0; padding-bottom: 0 }
 .limits { display: flex; flex-wrap: wrap; gap: 10px }
+#summary .limits { gap: 8px }
 .quota {
   flex: 1 1 138px; min-width: 0; padding: 13px 14px;
   border: 1px solid var(--oc-border); border-radius: 12px; background: var(--oc-subtle);
 }
 .quota.wide { flex: 2 1 264px }
+#quotas .quota {
+  padding: 12px 13px;
+  border-color: color-mix(in srgb, var(--oc-border) 78%, transparent); border-radius: 11px;
+  background: var(--oc-bg);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--oc-fg) 4%, transparent);
+}
 @container (width < 560px) {
   .quota:not(.wide) ~ .wide { order: 1 }
 }
@@ -64,10 +78,40 @@ h1,h2 { font-weight: 600 }
 }
 [data-oc-theme="dark"] .balance::before { opacity: .52; mask: linear-gradient(145deg, transparent 25%, black 70%) }
 .balance .value small { letter-spacing: normal }
-.stats { display: grid; grid-template-columns: 1.3fr 1.2fr 1fr 1fr; gap: 12px 20px }
-.stats > div { overflow-wrap: anywhere }
-@media (max-width: 680px) {
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+#quotas .windows .value { font-size: 21px }
+#quotas .balance {
+  border-color: color-mix(in srgb, var(--oc-primary) 14%, var(--oc-border));
+  background: color-mix(in srgb, var(--oc-primary) 5%, var(--oc-bg));
+}
+#quotas .balance::before { opacity: .18 }
+[data-oc-theme="dark"] #quotas .balance::before { opacity: .36 }
+.stats {
+  display: grid; grid-template-columns: 1.3fr 1.2fr 1fr 1fr; gap: 0; overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--oc-border) 82%, transparent); border-radius: 11px;
+  background: var(--oc-bg);
+}
+#today .stats > div { min-width: 0; padding: 11px 13px 10px; border-left: 1px solid var(--oc-border) }
+#today .stats > div:first-child { border-left: 0 }
+#today .stats .stat-label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#today .stats .value {
+  font-size: 16px; line-height: 1.25; font-weight: 600; letter-spacing: -.015em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#today .stats .value small { font-size: 12px; font-weight: 500; letter-spacing: 0 }
+#today .stats .stat-sub {
+  margin-top: 3px; font-size: 11px; line-height: 1.35; color: var(--oc-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+@container (max-width: 560px) {
+  #today .stats .value { font-size: 15px }
+}
+@container (max-width: 450px) {
+  #today .stats { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  #today .stats > div:nth-child(odd) { border-left: 0 }
+  #today .stats > div:nth-child(n+3) { border-top: 1px solid var(--oc-border) }
+}
+@container (max-width: 440px) {
+  #today .stats > div { padding: 10px 11px 9px }
 }
 .section-title { display: flex; align-items: center; gap: 5px }
 small { font-size: 12px; font-weight: 400; color: var(--oc-muted) }
@@ -133,10 +177,6 @@ footer { margin-top: 12px; font-size: 13px }
 .header-actions #refresh { width: 34px; padding: 0 }
 .header-actions svg { width: 15px; height: 15px; stroke-width: 1.8 }
 #refresh:disabled { opacity: .55; cursor: wait }
-#calendar .recent { --weekday-width: 48px; align-items: center }
-#calendar .recent .heatmap__cell-slot::after { content: ""; position: absolute; inset: -3px }
-#calendar .recent .heatmap__cell-slot:focus { outline: 2px solid var(--oc-fg); outline-offset: -2px }
-#day { white-space: pre-line; font-variant-numeric: tabular-nums }
 .tabs { display: flex; gap: 18px; margin-top: 12px; border-bottom: 1px solid var(--oc-border); overflow-x: auto }
 .tabs button {
   flex: none; background: transparent; border: 0; border-radius: 0; padding: 0; min-height: 42px;
@@ -217,10 +257,9 @@ footer { margin-top: 12px; font-size: 13px }
   display: block; background: var(--bone); border-radius: 4px;
 }
 .placeholder { width: min(8em, 80%); height: .85em; margin-block: .325em }
-.value .placeholder, #day .placeholder, .skeleton :is(h2,button) .placeholder, .pending-progress + small .placeholder {
+.value .placeholder, .skeleton :is(h2,button) .placeholder, .pending-progress + small .placeholder {
   display: inline-block; width: min(4em, 65%); height: .75em; margin: 0; vertical-align: middle;
 }
-#day .placeholder { width: 12em; margin-right: auto }
 .skeleton :is(h2,button) .placeholder { width: 3em }
 .pending-progress { height: 5px; margin: 7px 0 5px }
 .pending-progress + small .placeholder { width: 78% }

@@ -1,6 +1,6 @@
 # Turngate 个人模型网关
 
-Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。当前源码将 Host 可路由的原生模型合并到 **Turngate** 一组。侧栏的 53 周调用热力图、厂商额度、今日统计和模型列表可分别刷新。展开工作状态中的「用量」即可查看各家额度和余额。
+Turngate 把 GPT、GLM 和 DeepSeek 的调用出口、厂商凭据和用量账本放在家中主机。设备各持一把可撤销的配对密钥。OpenCode CLI 和 OpenChamber Web 可共用同一台托管 OpenCode Server。当前源码将 Host 可路由的原生模型合并到 **Turngate** 一组。侧栏的每日调用热力图、厂商额度、今日统计和模型列表可分别刷新。展开工作状态中的「用量」即可查看各家额度和余额。
 
 ```text
 同机：OpenCode → Connector → 127.0.0.1:9173 → Host → 厂商
@@ -25,10 +25,10 @@ Connector `0.2.7` 支持手机端 Side Panel 和 Pages。手机上可从会话�
 
 `0.2.9` 修复了 OpenCode 重载插件时中断在途请求的问题。首次从旧版升级前，请等正在生成的回复结束。
 
-在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.20` 换成 `#latest`。
+在 **Settings → Extensions** 选择从 Git 安装，粘贴完整地址。要跟随最新版本，将 `#v0.2.21` 换成 `#latest`。
 
 ```text
-https://github.com/ChangeHow/turngate.git#v0.2.20
+https://github.com/ChangeHow/turngate.git#v0.2.21
 ```
 
 启用扩展，批准插件和服务权限，在 **Plugin options** 中填两项：
