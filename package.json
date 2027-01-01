@@ -1,0 +1,59 @@
+{
+  "name": "turngate-connector",
+  "version": "0.2.22",
+  "private": true,
+  "type": "module",
+  "description": "Models, usage and quotas for your Turngate gateway",
+  "engines": {
+    "node": ">=24.14.0"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.10.3"
+    },
+    "contributes": {
+      "panel": {
+        "id": "turngate-connector",
+        "name": "Turngate",
+        "icon": "turngate.svg",
+        "entry": "page/index.html",
+        "mobile": true
+      },
+      "page": true,
+      "providerLogos": {
+        "turngate": "turngate.svg"
+      },
+      "opencodePlugin": {
+        "entry": "plugin",
+        "options": [
+          {
+            "id": "gatewayURL",
+            "type": "string",
+            "label": "Gateway domain",
+            "placeholder": "gateway.example.com",
+            "description": "Enter the domain from your Host. Use local only when OpenCode runs on the Host."
+          },
+          {
+            "id": "apiKey",
+            "type": "string",
+            "secret": true,
+            "label": "API Key",
+            "placeholder": "sk-turngate-…",
+            "description": "Paste the full key issued on your Turngate Host. Models load automatically after saving."
+          }
+        ]
+      },
+      "service": {
+        "entry": "service.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ]
+      },
+      "quota": {
+        "providers": []
+      }
+    }
+  }
+}
